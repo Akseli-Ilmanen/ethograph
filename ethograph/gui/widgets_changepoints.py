@@ -167,8 +167,8 @@ class ChangepointsWidget(QWidget):
         else:
             self.app_state.ds = new_ds
         store = getattr(self.app_state, "data_loader", None)
-        if store is not None and hasattr(store, "update_ds"):
-            store.update_ds(self.app_state.ds)
+        if store is not None:
+            store.invalidate()
 
     def _ensure_changepoints_visible(self):
         self.show_cp_checkbox.blockSignals(True)

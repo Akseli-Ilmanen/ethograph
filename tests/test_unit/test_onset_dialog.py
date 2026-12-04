@@ -24,7 +24,7 @@ from ethograph.gui.dialog_onset_model import (
     ensure_curve_run_chosen,
 )
 from ethograph.gui.widgets_curation import CurationPanel
-from ethograph.io.catalog import XarrayLoader
+from ethograph.io.catalog import SessionLoader
 from ethograph.labels import onset_curves
 from ethograph.labels import onset_model as om
 from ethograph.labels.label_inputs import LabelInput
@@ -90,7 +90,7 @@ def predict_dialog(qapp, tmp_path):
     )
     state = ObservableAppState()
     state._yaml_path = str(tmp_path / "gui_settings.yaml")
-    state.data_loader = XarrayLoader(ds)
+    state.data_loader = SessionLoader.for_dataset(ds)
     state.metadata_df = METADATA
     om.save_config(om.OnsetModelConfig(name="m", targets={1: "approach"}, features={"signal": {}}))
     dialog = PredictOnsetDialog(_Meta(state))

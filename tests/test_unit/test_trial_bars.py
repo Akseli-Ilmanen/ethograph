@@ -3,12 +3,13 @@
 from __future__ import annotations
 
 from ethograph.gui.trial_bars import trial_bars
+from ethograph.io.query import SessionTrials
 from ethograph.io.time_model import SourceCollection, TimeRange
 
 
 def _collection() -> SourceCollection:
     sc = SourceCollection()
-    sc.set_trials([1, 2, 3, 4], starts=[0.0, 10.0, 20.0, 30.0], stops=[9.0, 19.0, 29.0, 39.0])
+    sc.set_trials(SessionTrials.from_intervals([1, 2, 3, 4], [0.0, 10.0, 20.0, 30.0], [9.0, 19.0, 29.0, 39.0]))
     return sc
 
 

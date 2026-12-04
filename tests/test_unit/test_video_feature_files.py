@@ -13,6 +13,7 @@ import xarray as xr
 import yaml
 
 from ethograph.io.data_loader import LoadResult
+from ethograph.io.nwb_alignment import EmpytAlignment
 from ethograph.io.trialtree import TrialTree
 from ethograph.io.video_feature_files import (
     ATTACHED_FROM,
@@ -33,7 +34,7 @@ FILES = {1: "trial001-cam-1.mp4", 2: "trial002-cam-1.mp4"}
 SIDE_FILES = {1: "trial001-cam-2.mp4", 2: "trial002-cam-2.mp4"}
 
 
-class _Alignment:
+class _Alignment(EmpytAlignment):
     """Names each trial's video per camera; sample 0 of the video sits at *offset*."""
 
     cameras: list[str] = []
@@ -245,7 +246,7 @@ def test_config_resolves_video_feature_folders_against_the_file(tmp_path: Path):
 def test_session_open_attaches_the_folders_and_the_catalog_lists_them(tmp_path: Path):
     """What ``open_session`` does after loading: the variable exists for materialise."""
     from ethograph.features.columns import extract_features
-    from ethograph.io.catalog import XarrayLoader, catalog_from_xarray
+    from ethograph.io.catalog import SessionLoader, catalog_from_xarray
 
     dt, source = _tree(tmp_path)
     folder = _write_arrays(tmp_path / "emb", width=3)
@@ -258,7 +259,7 @@ def test_session_open_attaches_the_folders_and_the_catalog_lists_them(tmp_path: 
 
     assert [r.name for r in results] == ["feral"]
     assert "feral" in session.result.catalog.feature_choices()
-    _, data = extract_features(XarrayLoader(dt.trial(1)), {"feral": {"feral_dims": ["0", "2"]}})
+    _, data = extract_features(SessionLoader.for_dataset(dt.trial(1)), {"feral": {"feral_dims": ["0", "2"]}})
     assert data.shape == (N, 2)
     plain = Session(spec=SessionSpec(source=source), id="t", result=LoadResult(dt=dt))
     assert attach_video_feature_folders(plain) == []

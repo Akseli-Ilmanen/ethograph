@@ -24,12 +24,11 @@ from ethograph.features.neural import transform_units
 from ethograph.io import schema
 from ethograph.io.catalog import (
     INDIVIDUAL_DIMS,
-    PynappleLoader,
-    XarrayLoader,
+    SessionLoader,
     catalog_from_pynapple,
     catalog_from_xarray,
 )
-from ethograph.io.data_loader import LoadResult, load_features_dataset
+from ethograph.io.data_loader import LoadResult, load_features_dataset, tree_loader
 from ethograph.io.video_feature_files import AttachResult, VideoFeatureFiles, attach_video_features
 from ethograph.io.video_probe import probe_video
 from ethograph.labels.intervals import LABELING_AUTOMATED
@@ -52,7 +51,8 @@ logger = logging.getLogger(__name__)
 @dataclass
 class TrialWindow:
     """One trial as the loader sees it: ``select(..., t0, t1)`` on *loader*'s
-    clock; subtracting *shift* makes times trial-relative."""
+    clock; subtracting *shift* makes times trial-relative. A session's own
+    loader is already on the trial's clock (``None, None, 0.0``)."""
 
     trial: int | str
     loader: Any
@@ -124,19 +124,10 @@ class Session:
 
     def trial_windows(self, trials: list[int | str]) -> Iterator[TrialWindow]:
         base = self.result.data_loader
-        if base.backend == "xarray":
-            dt = self.result.dt
-            for tid in trials:
-                yield TrialWindow(tid, XarrayLoader(dt.trial(tid)), None, None, 0.0)
-            return
-        sc = self.result.source_collection
-        fresh = PynappleLoader(base.data, base.catalog)
         for tid in trials:
-            idx = sc.trial_index(tid)
-            if idx is None:
+            if base.trials is None or base.trials.index(tid) is None:
                 raise ValueError(f"{self.source}: trial {tid!r} has no time range in the alignment")
-            rng = sc.trial_range(idx)
-            yield TrialWindow(tid, fresh, rng.start_s, rng.end_s, rng.start_s)
+            yield TrialWindow(tid, base.at_trial(tid), None, None, 0.0)
 
     def curated_labels(self, trial: int | str) -> pd.DataFrame:
         """This trial's labels a model may learn from: ``manual`` and ``curated`` rows only."""
@@ -289,10 +280,19 @@ def attach_video_feature_folders(session: Session) -> list[AttachResult]:
         attach_video_features(dt, alignment, VideoFeatureFiles.from_paths(name, [folder]))
         for name, folder in folders.items()
     ]
-    catalog = catalog_from_xarray(dt.itrial(0), dt, nwb_alignment=alignment)
-    session.result.catalog = catalog
-    session.result.data_loader = XarrayLoader(dt.itrial(0), catalog)
+    _serve_tree(session, dt)
     return results
+
+
+def _serve_tree(session: Session, dt: Any) -> None:
+    """Point *session* at *dt*: its catalog and its loader are read off the tree."""
+    catalog = catalog_from_xarray(dt.itrial(0), dt, nwb_alignment=session.result.nwb_alignment)
+    session.result.dt = dt
+    session.result.catalog = catalog
+    loader = session.result.data_loader
+    session.result.data_loader = (
+        tree_loader(dt, catalog, session.result.nwb_alignment) if loader is None else loader.with_tree(dt, catalog)
+    )
 
 
 def attach_feral_embeddings(session: Session, config: SegmentConfig) -> AttachResult | None:
@@ -342,9 +342,7 @@ def attach_feral_embeddings(session: Session, config: SegmentConfig) -> AttachRe
         alignment.set_stream_rate(probe_video(str(first)).fps, "video", device)
     spec = VideoFeatureFiles.from_paths(FERAL, files, device=device)
     result = attach_video_features(dt, alignment, spec)
-    catalog = catalog_from_xarray(dt.itrial(0), dt, nwb_alignment=alignment)
-    session.result.catalog = catalog
-    session.result.data_loader = XarrayLoader(dt.itrial(0), catalog)
+    _serve_tree(session, dt)
     return result
 
 
@@ -396,7 +394,7 @@ def expand_neural_features(session: Session, config: SegmentConfig | None) -> No
     data[cfg.name] = frame
     catalog = catalog_from_pynapple(data, source_path=session.source)
     session.result.catalog = catalog
-    session.result.data_loader = PynappleLoader(data, catalog)
+    session.result.data_loader = SessionLoader.for_pynapple(data, catalog, session.result.data_loader.trials)
     session._sidecar = {**session.sidecar, cfg.name: {schema.KIND: schema.NEURAL_FEATURE, schema.NORMALISE: 1}}
     session._neural_feature = cfg.name
 
@@ -463,7 +461,7 @@ def expand_label_inputs(
         counts["with" if carried else "without"] += 1
         return add_label_inputs(ds, labels, classes, cfg.point_sigmas_s, clock, individuals=individuals, actor=actor)
 
-    session.result.dt = session.result.dt.map_trials(_expand)
+    _serve_tree(session, session.result.dt.map_trials(_expand))
     logger.info(
         "%s: label_inputs %s on %r's clock — %d trial(s) carry them, %d render as zeros",
         session.id,
@@ -530,7 +528,7 @@ def expand_changepoint_features(session: Session, config: SegmentConfig | None) 
             windows=cfg.windows,
         )
 
-    session.result.dt = session.result.dt.map_trials(_expand)
+    _serve_tree(session, session.result.dt.map_trials(_expand))
 
 
 def _probe_feature(loader: Any, window: TrialWindow, feature: str) -> tuple[dict[str, list[str]], float] | None:
@@ -697,7 +695,9 @@ def _changepoint_times_pynapple(session: Session, trial: int | str, selections: 
     import pynapple as nap
 
     data = session.result.pynapple_data or {}
-    window = next(session.trial_windows([trial]))
+    trials = session.result.data_loader.trials
+    start = 0.0 if trials is None else trials.start(trial)
+    stop = None if trials is None or trials.index(trial) is None else start + trials.duration(trial)
     wanted = {str(v) for v in selections.values()}
     times: list[np.ndarray] = []
     for obj in data.values():
@@ -712,9 +712,9 @@ def _changepoint_times_pynapple(session: Session, trial: int | str, selections: 
         for uid in matching or units:
             ts = obj[uid]
             t = np.asarray(ts.t, dtype=np.float64)
-            if window.t0 is not None and window.t1 is not None:
-                t = t[(t >= window.t0) & (t <= window.t1)]
-            times.append(t - window.shift)
+            if stop is not None:
+                t = t[(t >= start) & (t <= stop)]
+            times.append(t - start)
     if not times:
         return np.array([], dtype=np.float64)
     return np.unique(np.concatenate(times))

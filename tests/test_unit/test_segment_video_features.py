@@ -211,13 +211,13 @@ def test_merge_with_zero_offset_is_the_identity_mapping(tmp_path: Path):
 def test_merged_feature_is_selectable_by_the_pipeline(tmp_path: Path):
     """After merging, `s3d` is an ordinary feature the column layout can pin."""
     from ethograph.features.columns import extract_features
-    from ethograph.io.catalog import XarrayLoader
+    from ethograph.io.catalog import SessionLoader
 
     sidecar = tmp_path / "v_s3d.nc"
     _fake_features(60, dims=3, fps=100.0).to_netcdf(sidecar)
     ds = with_video_feature(_trial_ds(), sidecar, _Alignment(0.0), 1, "s3d")
 
-    time, data = extract_features(XarrayLoader(ds), {"s3d": {FEATURE_DIM: ["0", "1"]}})
+    time, data = extract_features(SessionLoader.for_dataset(ds), {"s3d": {FEATURE_DIM: ["0", "1"]}})
     assert data.shape == (30, 2)
     assert len(time) == 30
 

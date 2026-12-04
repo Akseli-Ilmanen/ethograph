@@ -184,7 +184,9 @@ def overlay_dataset(
         shape = _for_camera(arrays[shape_name], camera)
         if shape is not None:
             out["shape"] = shape
-    result = xr.Dataset(out)
+    # A dataset that also holds a 3D variable shares one x, y, z space coord:
+    # the camera's pixels are its x and y.
+    result = xr.Dataset(out).sel(space=["x", "y"])
     tdim = time_dim(da)
     if tdim != "time":
         result = result.rename({tdim: "time"})

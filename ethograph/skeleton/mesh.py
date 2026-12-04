@@ -25,6 +25,19 @@ through them (a stick), so its roll is not needed; with three or more, a frame
 whose remaining landmarks lie on one line is not placed, because the roll about
 that line would be arbitrary.
 Only a mesh with a landmarks file is offered: without one it cannot be placed.
+
+A dataset that already knows where its parts are says so in two variables, and
+the mesh is then drawn there instead of being fitted (:func:`read_frame`,
+:func:`place_mesh_in_frame`)::
+
+    frame_rotation  (time, frame, quat)   frame -> world, unit quaternion x, y, z, w (scipy's order)
+    frame_origin    (time, frame, space)  the frame's origin in the world
+
+``frame`` names the parts (``head``, ``body``); both variables may also have an
+individuals dim. The mesh must be in the frame's own coordinates. Its size is
+``scale`` of the landmarks file (mesh units -> data units) when given, else the
+scale fitted from the landmarks as above. A sample whose rotation or origin is
+not finite is not drawn.
 """
 
 from __future__ import annotations
@@ -43,6 +56,13 @@ MIN_LANDMARKS = 3
 #: Landmarks whose 2nd singular value is below this fraction of their 1st lie on
 #: a line: the roll about it is undetermined.
 COLLINEAR_RATIO = 0.05
+
+#: The variables of a dataset that carries its parts' poses, and their dims.
+FRAME_ROTATION = "frame_rotation"
+FRAME_ORIGIN = "frame_origin"
+FRAME_DIM = "frame"
+QUAT_ORDER = ("x", "y", "z", "w")
+ORIGIN_ORDER = ("x", "y", "z")
 
 _PLY_TYPES = {
     "char": "i1", "uchar": "u1", "short": "i2", "ushort": "u2", "int": "i4", "uint": "u4",
@@ -63,6 +83,8 @@ class MeshModel:
     weights: dict[str, float] = field(default_factory=dict)
     #: A landmark further than this from its keypoint (mesh units) is dropped; ``None`` drops none.
     outlier: float | None = None
+    #: Mesh units -> data units; ``None`` fits it from the landmarks.
+    scale: float | None = None
 
     @property
     def vertex_colors(self) -> np.ndarray | None:
@@ -149,8 +171,19 @@ def load_mesh(ply: Path) -> MeshModel:
     negative = sorted(k for k, v in weights.items() if v < 0)
     if negative:
         raise ValueError(f"{path}: weights of {negative} are negative")
-    outlier = config.get("outlier")
-    return MeshModel(ply.stem, vertices, faces, landmarks, colors, weights, None if outlier is None else float(outlier))
+    outlier, scale = config.get("outlier"), config.get("scale")
+    if scale is not None and float(scale) <= 0:
+        raise ValueError(f"{path}: scale must be positive, not {scale}")
+    return MeshModel(
+        ply.stem,
+        vertices,
+        faces,
+        landmarks,
+        colors,
+        weights,
+        None if outlier is None else float(outlier),
+        None if scale is None else float(scale),
+    )
 
 
 def similarity_fit(
@@ -253,3 +286,78 @@ def place_mesh(
         return None
     s, rotation, shift = fit
     return (s * model.vertices @ rotation.T + shift).astype(np.float32)
+
+
+@dataclass(frozen=True)
+class FrameTrack:
+    """One part's pose over time, as the dataset stores it."""
+
+    time: np.ndarray  # (T,)
+    rotation: np.ndarray  # (T, 4) quaternions x, y, z, w
+    origin: np.ndarray  # (T, 3)
+
+
+def frame_names(store) -> list[str]:
+    """The parts whose pose *store* carries: the ``frame`` values both variables have."""
+    if store is None or not hasattr(store, "feature_dims"):
+        return []
+    rotation = (store.feature_dims(FRAME_ROTATION) or {}).get(FRAME_DIM, ())
+    origin = (store.feature_dims(FRAME_ORIGIN) or {}).get(FRAME_DIM, ())
+    return [str(name) for name in rotation if name in origin]
+
+
+def _ordered(plot_data, order: tuple[str, ...], what: str) -> np.ndarray:
+    """``(T, len(order))`` with the columns in *order*, by their labels when they are named."""
+    data = np.asarray(plot_data.data, dtype=float)
+    if data.ndim != 2 or data.shape[1] != len(order):
+        raise ValueError(f"{what} selected as {data.shape}, expected {len(order)} columns ({', '.join(order)})")
+    labels = [str(label).lower() for label in getattr(plot_data, "dim_labels", None) or []]
+    if set(labels) == set(order):
+        data = data[:, [labels.index(k) for k in order]]
+    return data
+
+
+def read_frame(
+    store, frame: str, selection: dict[str, str] | None = None, t0: float | None = None, t1: float | None = None
+) -> FrameTrack | None:
+    """The pose of *frame* over ``[t0, t1]``, or ``None`` when *store* does not have it.
+
+    *selection* pins every other dim the two variables have (an individual).
+    """
+    pins = {**(selection or {}), FRAME_DIM: frame}
+    rotation = store.select(FRAME_ROTATION, pins, t0=t0, t1=t1)
+    origin = store.select(FRAME_ORIGIN, pins, t0=t0, t1=t1)
+    if rotation is None or origin is None or rotation.data is None or origin.data is None:
+        return None
+    n = min(len(rotation.time), len(origin.time))
+    return FrameTrack(
+        np.asarray(rotation.time, dtype=float)[:n],
+        _ordered(rotation, QUAT_ORDER, FRAME_ROTATION)[:n],
+        _ordered(origin, ORIGIN_ORDER, FRAME_ORIGIN)[:n],
+    )
+
+
+def quaternion_matrix(quat: np.ndarray) -> np.ndarray | None:
+    """The rotation matrix of quaternion ``(x, y, z, w)``; ``None`` when it is not finite or is zero."""
+    quat = np.asarray(quat, dtype=float)
+    norm = np.linalg.norm(quat)
+    if not np.isfinite(norm) or norm == 0:
+        return None
+    x, y, z, w = quat / norm
+    return np.array(
+        [
+            [1 - 2 * (y * y + z * z), 2 * (x * y - z * w), 2 * (x * z + y * w)],
+            [2 * (x * y + z * w), 1 - 2 * (x * x + z * z), 2 * (y * z - x * w)],
+            [2 * (x * z - y * w), 2 * (y * z + x * w), 1 - 2 * (x * x + y * y)],
+        ]
+    )
+
+
+def place_mesh_in_frame(model: MeshModel, quat: np.ndarray, origin: np.ndarray, scale: float) -> np.ndarray | None:
+    """The mesh's vertices where the data says its frame is: rotation *quat* ``(x, y, z, w)``
+    frame -> world and *origin*, at *scale*. ``None`` when either is not finite."""
+    rotation = quaternion_matrix(quat)
+    origin = np.asarray(origin, dtype=float)
+    if rotation is None or not np.isfinite(origin).all():
+        return None
+    return (scale * model.vertices @ rotation.T + origin).astype(np.float32)

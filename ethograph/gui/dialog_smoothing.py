@@ -61,7 +61,6 @@ from ethograph.gui.active_panel import PanelKind
 from ethograph.gui.notify import notify
 from ethograph.gui.plots_lineplot import LinePreview
 from ethograph.gui.theme import monospace_font
-from ethograph.io.catalog import PynappleLoader
 
 CACHE_KEY = "smoothing"
 _SLIDER_STEPS = 1000
@@ -820,7 +819,7 @@ class SmoothingDialog(QDialog):
 
     def _backend(self) -> str:
         loader = getattr(self._app_state, "data_loader", None)
-        return "pynapple" if isinstance(loader, PynappleLoader) else "xarray"
+        return str(getattr(loader, "backend", "xarray"))
 
     def _feature_and_selections(self) -> tuple[str | None, dict[str, str]]:
         if self._plot is None:

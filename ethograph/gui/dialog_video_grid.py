@@ -32,6 +32,11 @@ The clips are arranged for comparison, not for browsing:
   one frame (of the page's fastest clip) back or forward.
 * A point event's clip carries a **red marker** in the bottom-right corner on
   the frame the event falls on.
+* **Show** picks what a clip is: the ticked cameras' video, or any open
+  skeleton or space panel (2D or 3D) rendered over the clip's span with that
+  panel's current settings (:mod:`~ethograph.gui.video_grid_panels`).
+* Each tile's **Export** box collects clips across pages; **Export MP4…**
+  writes them side by side, played together at the grid's speed, as one video.
 
 Frames are decoded one screenful at a time (at :data:`CLIP_MAX_SIDE`), so the
 first one is quick and memory stays bounded; while a page is on screen the
@@ -48,9 +53,14 @@ from __future__ import annotations
 import logging
 import math
 import threading
+from collections.abc import Callable
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+from fractions import Fraction
+from pathlib import Path
 
+import av
+import cv2
 import numpy as np
 import pandas as pd
 import pyqtgraph as pg
@@ -58,6 +68,7 @@ from qtpy.QtCore import QPointF, Qt, QTimer, Signal
 from qtpy.QtGui import QBrush, QColor, QImage, QKeySequence, QPainter, QPixmap, QShortcut
 from qtpy.QtWidgets import (
     QApplication,
+    QCheckBox,
     QComboBox,
     QDialog,
     QDoubleSpinBox,
@@ -102,8 +113,10 @@ from ethograph.gui.dialog_label_gridview import (
     settle,
     sort_entries,
 )
+from ethograph.gui.file_dialogs import browse_save_file
 from ethograph.gui.notify import notify
 from ethograph.gui.pose_fill import VideoFrameSource
+from ethograph.gui.video_grid_panels import PanelClipRenderer, PanelSource, panel_sources
 from ethograph.labels.intervals import EVENT_TYPE_POINT, HUMAN_CONFIDENCE, LABELING_MANUAL
 
 logger = logging.getLogger(__name__)
@@ -469,6 +482,115 @@ def decode_clips(
     decode_clip_jobs(jobs, max_side=max_side, progress_cb=report if progress_cb is not None else None)
 
 
+#: Height of the caption strip above each clip in an exported MP4.
+EXPORT_CAPTION_H = 28
+
+
+def _even(n: int) -> int:
+    """H.264 wants even frame sides."""
+    return n + (n % 2)
+
+
+def export_cell_size(entries: list[ClipEntry]) -> tuple[int, int]:
+    """``(width, height)`` of one clip's cell: the largest decoded frame."""
+    shapes = [e.frames.shape[1:3] for e in entries if e.frames is not None and len(e.frames)]
+    if not shapes:
+        raise ValueError("No clip has frames to export.")
+    return _even(max(w for _, w in shapes)), _even(max(h for h, _ in shapes))
+
+
+def _fit_into(frame: np.ndarray, width: int, height: int) -> np.ndarray:
+    """*frame* scaled to fit ``width × height``, centred on black."""
+    h, w = frame.shape[:2]
+    scale = min(width / w, height / h)
+    new_w, new_h = max(1, int(round(w * scale))), max(1, int(round(h * scale)))
+    cell = np.zeros((height, width, 3), dtype=np.uint8)
+    y0, x0 = (height - new_h) // 2, (width - new_w) // 2
+    cell[y0 : y0 + new_h, x0 : x0 + new_w] = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+    return cell
+
+
+def _hex_rgb(color_hex: str) -> tuple[int, int, int]:
+    value = color_hex.lstrip("#")
+    return int(value[0:2], 16), int(value[2:4], 16), int(value[4:6], 16)
+
+
+def grid_frame(
+    entries: list[ClipEntry], t: float, columns: int, cell: tuple[int, int], *, captions: bool = True
+) -> np.ndarray:
+    """One frame of the exported grid: every clip at *t* seconds in (a clip
+    that has ended holds its last frame). With *captions* each has its name and
+    trial above it and the point-event marker on; without, the clips touch."""
+    width, height = cell
+    rows = math.ceil(len(entries) / columns)
+    caption_h = EXPORT_CAPTION_H if captions else 0
+    cell_h = height + caption_h
+    out = np.zeros((rows * cell_h, columns * width, 3), dtype=np.uint8)
+    for i, entry in enumerate(entries):
+        y, x = (i // columns) * cell_h, (i % columns) * width
+        if captions:
+            cv2.putText(
+                out,
+                f"{entry.name} | trial {entry.trial}",
+                (x + 6, y + EXPORT_CAPTION_H - 9),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                _hex_rgb(entry.color_hex),
+                1,
+                cv2.LINE_AA,
+            )
+        idx = frame_index(entry, t)
+        if idx is None:
+            continue
+        body = _fit_into(entry.frames[idx], width, height)  # type: ignore[index]
+        if captions and marker_visible(entry, t):
+            radius = max(4, int(min(width, height) * MARKER_RADIUS_FRACTION))
+            centre = (width - radius - radius // 2 - 2, height - radius - radius // 2 - 2)
+            cv2.circle(body, centre, radius, _hex_rgb(MARKER_COLOR), -1, cv2.LINE_AA)
+        out[y + caption_h : y + cell_h, x : x + width] = body
+    return out
+
+
+def write_clips_mp4(
+    entries: list[ClipEntry],
+    path: str | Path,
+    *,
+    columns: int,
+    speed: float = 1.0,
+    captions: bool = True,
+    progress_cb: Callable[[int, int], bool] | None = None,
+) -> bool:
+    """Write *entries* side by side, played together, as one H.264 MP4.
+
+    Sampled at the fastest clip's rate over the longest clip — the player's
+    own timeline — and written at that rate × *speed*, so a slowed-down
+    review exports slowed down. ``False`` when *progress_cb* cancelled.
+    """
+    fps = page_fps(entries)
+    if fps is None:
+        raise ValueError("No clip has frames to export.")
+    columns = max(1, min(columns, len(entries)))
+    cell = export_cell_size(entries)
+    times = np.arange(int(math.floor(page_duration(entries) * fps + 1e-9)) + 1) / fps
+    first = grid_frame(entries, 0.0, columns, cell, captions=captions)
+    container = av.open(str(path), "w")
+    try:
+        stream = container.add_stream("libx264", rate=Fraction(fps * speed).limit_denominator(1000))
+        stream.height, stream.width = first.shape[:2]
+        stream.pix_fmt = "yuv420p"
+        for k, t in enumerate(times):
+            if progress_cb is not None and not progress_cb(k, len(times)):
+                return False
+            image = first if k == 0 else grid_frame(entries, float(t), columns, cell, captions=captions)
+            for packet in stream.encode(av.VideoFrame.from_ndarray(image, format="rgb24")):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+    finally:
+        container.close()
+    return True
+
+
 # ----------------------------------------------------------------------
 # Tiles + player
 # ----------------------------------------------------------------------
@@ -479,13 +601,16 @@ class _ClipTile(QFrame):
 
     clicked = Signal(object)
     double_clicked = Signal(object)
+    #: ``(entry, checked)`` when the tile's Export box is toggled.
+    export_toggled = Signal(object, bool)
 
-    def __init__(self, entry: ClipEntry, parent=None):
+    def __init__(self, entry: ClipEntry, parent=None, *, export: bool = False):
         super().__init__(parent)
         self.entry = entry
         self.setObjectName("clipTile")
         self.setCursor(Qt.PointingHandCursor)
         self._image_size = (160, 90)
+        self.minimal = False
         lay = QVBoxLayout(self)
         lay.setContentsMargins(3, 3, 3, 3)
         lay.setSpacing(2)
@@ -504,6 +629,11 @@ class _ClipTile(QFrame):
         self.confidence.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
         self.confidence.setToolTip("Confidence of this label — red below the flag threshold.")
         header.addWidget(self.confidence, 0)
+        self.export_box = QCheckBox("Export")
+        self.export_box.setChecked(export)
+        self.export_box.setToolTip("Include this clip in Export MP4…")
+        self.export_box.toggled.connect(lambda checked: self.export_toggled.emit(self.entry, checked))
+        header.addWidget(self.export_box, 0)
         lay.addLayout(header)
         self.image = QLabel()
         self.image.setAlignment(Qt.AlignCenter)
@@ -514,6 +644,25 @@ class _ClipTile(QFrame):
         self.caption.setWordWrap(True)
         lay.addWidget(self.caption)
         self.refresh_caption()
+
+    def set_minimal(self, minimal: bool) -> None:
+        """Only the picture: no title, caption, boxes or margin."""
+        self.minimal = minimal
+        for widget in (self.title, self.confidence, self.export_box, self.caption):
+            widget.setVisible(not minimal)
+        margin = 0 if minimal else 3
+        self.layout().setContentsMargins(margin, margin, margin, margin)
+        self.layout().setSpacing(0 if minimal else 2)
+        self.image.setStyleSheet("" if minimal else "background: #111;")
+        self._fix_size()
+
+    def _fix_size(self) -> None:
+        """A minimal tile is exactly its picture, so neighbours touch."""
+        if self.minimal:
+            self.setFixedSize(*self._image_size)
+        else:
+            self.setMinimumSize(0, 0)
+            self.setMaximumSize(16777215, 16777215)
 
     def refresh_caption(self, threshold: float = 0.0) -> None:
         e = self.entry
@@ -539,6 +688,7 @@ class _ClipTile(QFrame):
     def set_image_size(self, width: int, height: int) -> None:
         self._image_size = (max(40, width), max(30, height))
         self.image.setFixedSize(*self._image_size)
+        self._fix_size()
 
     def show_frame(self, frame: np.ndarray | None, marker: bool) -> None:
         if frame is None:
@@ -546,8 +696,10 @@ class _ClipTile(QFrame):
             return
         h, w = frame.shape[:2]
         qimage = QImage(frame.data, w, h, 3 * w, QImage.Format_RGB888)
-        pixmap = QPixmap.fromImage(qimage).scaled(*self._image_size, Qt.KeepAspectRatio, Qt.FastTransformation)
-        if marker:
+        # A minimal cell has the clip's own shape: fill it, so no sliver of background shows.
+        aspect = Qt.IgnoreAspectRatio if self.minimal else Qt.KeepAspectRatio
+        pixmap = QPixmap.fromImage(qimage).scaled(*self._image_size, aspect, Qt.FastTransformation)
+        if marker and not self.minimal:
             painter = QPainter(pixmap)
             painter.setRenderHint(QPainter.Antialiasing)
             radius = max(4, int(min(pixmap.width(), pixmap.height()) * MARKER_RADIUS_FRACTION))
@@ -618,6 +770,8 @@ class VideoGridPlayer(QWidget):
         self._dur_dialog: DurationHistogramsDialog | None = None
         #: The burst-scatter popup while it is open.
         self._scatter_dialog: BurstScatterDialog | None = None
+        #: Clips ticked for Export MP4…, in the order they were ticked — kept across pages.
+        self._export: list[ClipEntry] = []
 
         layout = QVBoxLayout(self)
         head = QHBoxLayout()
@@ -698,6 +852,13 @@ class VideoGridPlayer(QWidget):
         )
         self.histogram_btn.clicked.connect(self._show_histograms)
         top.addWidget(self.histogram_btn)
+        self.minimal_box = QCheckBox("Minimal")
+        self.minimal_box.setToolTip(
+            "Only the clips, edge to edge: no titles, captions, borders or gaps. Export MP4 writes them the same way."
+        )
+        self.minimal_box.setChecked(bool(self.app_state.get_with_default("video_grid_minimal")))
+        self.minimal_box.toggled.connect(self._on_minimal_toggled)
+        top.addWidget(self.minimal_box)
         # The confidence rule lives in the histogram popup; this drives it.
         self.rule_controller = ConfidenceRuleController(
             meta, entries_fn=lambda: self._all_entries, parent=self, read_only=read_only
@@ -711,7 +872,7 @@ class VideoGridPlayer(QWidget):
 
         self._grid_host = QWidget()
         self._grid = QGridLayout(self._grid_host)
-        self._grid.setSpacing(8)
+        self._apply_minimal()
         # _fit_tiles() below reserves exactly `spacing` on every edge (the
         # `+1` gap terms) — the style's own default content margins (often
         # wider than that) are not accounted for. Left at their default, the
@@ -776,6 +937,15 @@ class VideoGridPlayer(QWidget):
         self.next_label_btn.setToolTip("Show the clips of the next label class")
         self.next_label_btn.clicked.connect(lambda: self._step_label(+1))
         controls.addWidget(self.next_label_btn)
+        self.export_btn = QPushButton()
+        self.export_btn.setAutoDefault(False)
+        self.export_btn.setToolTip(
+            "Write the clips ticked Export (on any page) side by side, played together,\n"
+            "as one MP4 — at this grid's playback speed, ready for a slide."
+        )
+        self.export_btn.clicked.connect(self._export_mp4)
+        controls.addWidget(self.export_btn)
+        self._sync_export_button()
         layout.addLayout(controls)
 
         # ←/→ step one frame while anything in the player has focus (the
@@ -901,7 +1071,9 @@ class VideoGridPlayer(QWidget):
                 widget.deleteLater()
         self._tiles = []
         for i, entry in enumerate(page):
-            tile = _ClipTile(entry)
+            tile = _ClipTile(entry, export=any(e is entry for e in self._export))
+            tile.set_minimal(self.minimal)
+            tile.export_toggled.connect(self._on_export_toggled)
             tile.clicked.connect(self._on_tile_clicked)
             tile.double_clicked.connect(self._on_tile_double_clicked)
             self._grid.addWidget(tile, i // self._columns, i % self._columns)
@@ -979,6 +1151,23 @@ class VideoGridPlayer(QWidget):
         else:
             super().keyPressEvent(event)
 
+    @property
+    def minimal(self) -> bool:
+        return self.minimal_box.isChecked()
+
+    def _on_minimal_toggled(self, checked: bool) -> None:
+        self.app_state.video_grid_minimal = bool(checked)
+        self._apply_minimal()
+        for tile in self._tiles:
+            tile.set_minimal(checked)
+        self._apply_styles()
+        self._fit_tiles()
+        self._render()
+
+    def _apply_minimal(self) -> None:
+        self._grid.setSpacing(0 if self.minimal else 8)
+        self._grid.setAlignment(Qt.AlignmentFlag.AlignCenter if self.minimal else Qt.AlignmentFlag(0))
+
     def _fit_tiles(self) -> None:
         if not self._tiles:
             return
@@ -988,6 +1177,14 @@ class VideoGridPlayer(QWidget):
         avail_h = max(150, self._grid_host.height() - spacing * (rows + 1))
         tile_w = avail_w // self._columns
         tile_h = avail_h // rows
+        if self.minimal:
+            # Cells in the clips' own shape, so the pictures touch on every side.
+            shapes = [t.entry.frames.shape[1:3] for t in self._tiles if t.entry.frames is not None]
+            height, width = shapes[0] if shapes else (3, 4)
+            cell_w = int(min(self._grid_host.width() / self._columns, self._grid_host.height() / rows * width / height))
+            for tile in self._tiles:
+                tile.set_image_size(cell_w, int(cell_w * height / width))
+            return
         caption_h = 48  # title + caption rows
         for tile in self._tiles:
             tile.set_image_size(tile_w - 10, tile_h - caption_h)
@@ -1130,7 +1327,9 @@ class VideoGridPlayer(QWidget):
         verdicts = self.verdict_bar.verdicts
         for tile in self._tiles:
             entry = tile.entry
-            if verdicts.is_clicked(entry):
+            if self.minimal:
+                tile.setStyleSheet("QFrame#clipTile { border: none; }")
+            elif verdicts.is_clicked(entry):
                 tile.setStyleSheet(_TILE_TAGGED_STYLE)
             elif is_low_confidence(entry, threshold):
                 tile.setStyleSheet(_TILE_LOW_STYLE)
@@ -1223,6 +1422,54 @@ class VideoGridPlayer(QWidget):
 
     def _on_scatter_closed(self, *_args) -> None:
         self._scatter_dialog = None
+
+    def _on_export_toggled(self, entry: ClipEntry, checked: bool) -> None:
+        self._export = [e for e in self._export if e is not entry]
+        if checked:
+            self._export.append(entry)
+        self._sync_export_button()
+
+    def _sync_export_button(self) -> None:
+        # Nothing ticked: the clips on screen are what gets written.
+        self.export_btn.setText(f"Export MP4 ({len(self._export)})…" if self._export else "Export MP4 (screen)…")
+
+    def _export_mp4(self) -> None:
+        clips = [e for e in self._export or self.page if e.frames is not None and len(e.frames)]
+        if not clips:
+            notify("No clip has frames to export.", severity="warning")
+            return
+        path = browse_save_file(self, self.app_state, "Export clips as MP4", "video_grid.mp4", "MP4 video (*.mp4)")
+        if not path:
+            return
+        self.stop()
+        progress = QProgressDialog("Writing MP4…", "Cancel", 0, 100, self)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+
+        def on_progress(done: int, total: int) -> bool:
+            progress.setMaximum(total)
+            progress.setValue(done)
+            QApplication.processEvents()
+            return not progress.wasCanceled()
+
+        try:
+            finished = write_clips_mp4(
+                clips,
+                path,
+                columns=self._columns,
+                speed=self.speed_factor(),
+                captions=not self.minimal,
+                progress_cb=on_progress,
+            )
+        except OSError as exc:
+            progress.close()
+            notify(f"Could not write {path}: {exc}", severity="error")
+            return
+        progress.close()
+        if finished:
+            notify(f"Exported {len(clips)} clips to {path}")
+        else:
+            Path(path).unlink(missing_ok=True)
 
     def _on_tile_clicked(self, entry: ClipEntry) -> None:
         """A single click tags the clip's label for review."""
@@ -1366,6 +1613,30 @@ class _Prefetch:
     cancel: threading.Event
 
 
+class _PanelSourceCombo(QComboBox):
+    """Video, or one of the skeleton / space panels open right now (re-listed on every open)."""
+
+    def __init__(self, meta, parent=None):
+        super().__init__(parent)
+        self._meta = meta
+        self.refill()
+
+    def refill(self) -> None:
+        current = self.currentText()
+        self.blockSignals(True)
+        self.clear()
+        self.addItem("Video (the ticked cameras)", None)
+        for source in panel_sources(getattr(self._meta, "data_widget", None)):
+            self.addItem(source.name, source)
+        self.setCurrentIndex(max(0, self.findText(current)))
+        self.blockSignals(False)
+        self.currentIndexChanged.emit(self.currentIndex())
+
+    def showPopup(self) -> None:
+        self.refill()
+        super().showPopup()
+
+
 class VideoGridDialog(QDialog):
     """*Setup* picks labels, filters, cameras and the playback layout;
     *Playback* is the grid player."""
@@ -1385,6 +1656,8 @@ class VideoGridDialog(QDialog):
         #: worker instead of decoding twice; a jump elsewhere abandons it.
         self._prefetch: _Prefetch | None = None
         self._prefetch_pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="video-grid-prefetch")
+        #: Set while the clips are drawn by a panel rather than decoded from video.
+        self._renderer: PanelClipRenderer | None = None
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
@@ -1397,6 +1670,36 @@ class VideoGridDialog(QDialog):
         # The layout choices are remembered across sessions and datasets
         # (SCOPE_GLOBAL): each spin opens at the saved value and writes back.
         state = self.app_state
+        show_group = QGroupBox("Show")
+        show_lay = QGridLayout(show_group)
+        show_lay.addWidget(QLabel("Clips from:"), 0, 0)
+        self.source_combo = _PanelSourceCombo(meta)
+        self.source_combo.setToolTip(
+            "Video, or an open skeleton / space panel (2D or 3D): each clip is then drawn by\n"
+            "that panel over the label's span, with everything set on it — individuals,\n"
+            "keypoints, meshes, following camera, colours, confidence threshold."
+        )
+        show_lay.addWidget(self.source_combo, 0, 1)
+        show_lay.addWidget(QLabel("Panel frame rate, at most:"), 1, 0)
+        self.panel_fps_spin = QDoubleSpinBox()
+        self.panel_fps_spin.setRange(1.0, 240.0)
+        self.panel_fps_spin.setDecimals(1)
+        self.panel_fps_spin.setSuffix(" fps")
+        self.panel_fps_spin.setValue(float(state.get_with_default("video_grid_panel_max_fps")))
+        self.panel_fps_spin.setToolTip(
+            "A panel clip is drawn at its data's own rate, capped here — every frame is a render."
+        )
+        self.panel_fps_spin.valueChanged.connect(lambda v: setattr(state, "video_grid_panel_max_fps", float(v)))
+        show_lay.addWidget(self.panel_fps_spin, 1, 1)
+        # The remembered choice, when that panel is open; picking by hand is what remembers.
+        self.source_combo.setCurrentIndex(
+            max(0, self.source_combo.findText(str(state.get_with_default("video_grid_source"))))
+        )
+        self.source_combo.activated.connect(self._remember_source)
+        self.source_combo.currentIndexChanged.connect(self._on_source_changed)
+        layout.addWidget(show_group)
+        self._on_source_changed()
+
         play_group = QGroupBox("Playback layout")
         play_lay = QGridLayout(play_group)
         play_lay.addWidget(QLabel("Window around point events:"), 0, 0)
@@ -1455,6 +1758,21 @@ class VideoGridDialog(QDialog):
     def label_list(self):
         return self.setup.label_list
 
+    def _on_source_changed(self, *_args) -> None:
+        panel = self.source_combo.currentData() is not None
+        self.panel_fps_spin.setEnabled(panel)
+        if self.setup.camera_list is not None:
+            self.setup.camera_list.setEnabled(not panel)
+
+    def _remember_source(self, *_args) -> None:
+        source = self.source_combo.currentData()
+        self.app_state.video_grid_source = source.name if source is not None else ""
+
+    def _close_renderer(self) -> None:
+        if self._renderer is not None:
+            self._renderer.close()
+            self._renderer = None
+
     def _prefetch_page(self, page: list[ClipEntry]) -> None:
         """Start decoding *page* ahead on the prefetch worker (the pending
         one, if for another page, is abandoned)."""
@@ -1502,6 +1820,9 @@ class VideoGridDialog(QDialog):
         return True
 
     def _decode_page(self, page: list[ClipEntry]) -> None:
+        if self._renderer is not None:
+            self._render_page(self._renderer, page)
+            return
         if not self._await_prefetch(page):
             return
         todo = [e for e in page if e.frames is None and e.error is None]
@@ -1526,6 +1847,22 @@ class VideoGridDialog(QDialog):
         )
         progress.close()
 
+    def _render_page(self, renderer: PanelClipRenderer, page: list[ClipEntry]) -> None:
+        todo = [e for e in page if e.frames is None and e.error is None]
+        if not todo:
+            return
+        progress = QProgressDialog(f"Rendering clips from {renderer.source.name}…", "Cancel", 0, len(todo), self)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+
+        def on_progress(done: int) -> bool:
+            progress.setValue(done)
+            QApplication.processEvents()
+            return not progress.wasCanceled()
+
+        renderer.render(page, progress_cb=on_progress)
+        progress.close()
+
     def generate(self) -> None:
         """Build the grid as if *Generate* were pressed (a workflow's entry)."""
         self._generate()
@@ -1539,7 +1876,12 @@ class VideoGridDialog(QDialog):
         if df is None or df.empty:
             notify("No labels loaded.", severity="warning")
             return
-        cameras = self.setup.selected_cameras()
+        source: PanelSource | None = self.source_combo.currentData()
+        if source is not None and not source.plot.isVisible():
+            notify(f"{source.name} is no longer open.", severity="warning")
+            self.source_combo.refill()
+            return
+        cameras: list[str | None] = [source.name] if source is not None else self.setup.selected_cameras()
         if not cameras:
             notify("Tick at least one camera.", severity="warning")
             return
@@ -1558,6 +1900,9 @@ class VideoGridDialog(QDialog):
                 severity="warning",
             )
             return
+        self._close_renderer()
+        if source is not None:
+            self._renderer = PanelClipRenderer(source, self.app_state, self.panel_fps_spin.value())
         self._show_player(entries)
 
     def _show_player(self, entries: list[ClipEntry]) -> None:
@@ -1571,7 +1916,8 @@ class VideoGridDialog(QDialog):
             columns=self.columns_spin.value(),
             per_page=self.per_page_spin.value(),
             decode_fn=self._decode_page,
-            prefetch_fn=self._prefetch_page,
+            # A panel renders on the GUI thread: nothing to do ahead.
+            prefetch_fn=self._prefetch_page if self._renderer is None else None,
             parent=self,
             read_only=not self.setup.source.writable,
         )
@@ -1590,4 +1936,5 @@ class VideoGridDialog(QDialog):
             self.player.stop()
         self._drop_prefetch()
         self._prefetch_pool.shutdown(wait=False)
+        self._close_renderer()
         super().closeEvent(event)

@@ -573,6 +573,16 @@ class IOWidget(QWidget):
         controls_row = QHBoxLayout()
         controls_row.setContentsMargins(0, 0, 0, 0)
         self._pred_controls_row = controls_row
+        self.pred_differences_checkbox = QCheckBox("Mark differences")
+        self.pred_differences_checkbox.setToolTip(
+            "Draw a red bar along the bottom of each prediction panel wherever its set and the\n"
+            "working labels (the ground truth) disagree in the current trial: a missing or extra\n"
+            "label, another class, or a boundary placed elsewhere.\n"
+            "Point events are judged at the run's own tolerance, so a plain .tsv's are not marked.\n"
+            "A trial with no labels has no ground truth and is left unmarked."
+        )
+        self.pred_differences_checkbox.setChecked(bool(self.app_state.pred_show_differences))
+        controls_row.addWidget(self.pred_differences_checkbox)
         controls_row.addStretch(1)
 
         pred_group_layout.addLayout(controls_row)
@@ -1740,6 +1750,7 @@ class IOWidget(QWidget):
         self.import_predictions_from_tsv_action.triggered.connect(self.labels_widget._import_predictions_from_tsv)
         self.remove_predictions_btn.clicked.connect(self.labels_widget._remove_selected_prediction_set)
         self.pred_sets_list.currentItemChanged.connect(self.labels_widget._on_prediction_set_selected)
+        self.pred_differences_checkbox.toggled.connect(self.labels_widget.set_prediction_differences_shown)
 
     def wire_ephys_signals(self, ephys_widget):
         """Connect neurons UI to EphysWidget methods."""

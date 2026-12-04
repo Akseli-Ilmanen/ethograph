@@ -19,7 +19,7 @@ import pytest
 
 from ethograph.gui.plots_base import PanelStateMixin
 from ethograph.gui.pose_annotate import KINEMATICS, KeypointStore, store_to_dataset
-from ethograph.io.catalog import XarrayLoader
+from ethograph.io.catalog import SessionLoader
 
 FPS = 25.0
 N_FRAMES = 12
@@ -67,17 +67,21 @@ def _rendered(loader, panel, feature: str):
 
 
 def test_a_keypoint_feature_has_three_dims_to_pin(keypoint_ds):
-    loader = XarrayLoader(keypoint_ds)
+    loader = SessionLoader.for_dataset(keypoint_ds)
     assert set(loader.feature_dims("position")) == {"space", "keypoint", "individual"}
 
 
-def test_unpinned_dims_never_reach_a_plot(keypoint_ds):
-    """The failure this guards. `sel_valid` refuses to return four axes, so a
-    panel whose selections pin nothing produces no data at all — silently, from
-    the user's side: the panel is simply empty."""
-    loader = XarrayLoader(keypoint_ds)
-    with pytest.raises(AssertionError):
-        _rendered(loader, _Panel(_FakeAppState(loader, {})), "position")
+def test_unpinned_dims_are_columns_named_after_every_free_dim(keypoint_ds):
+    """Nothing pinned is not an error: every combination left free is one column,
+    labelled by the dims that tell them apart."""
+    loader = SessionLoader.for_dataset(keypoint_ds)
+    plot_data = loader.select("position", {})
+    sizes = keypoint_ds["position"].sizes
+    assert plot_data.data.shape == (sizes["time"], sizes["space"] * sizes["keypoint"] * sizes["individual"])
+    first = keypoint_ds["position"].isel(space=0, keypoint=0, individual=0)
+    label = "_".join(str(first.coords[d].item()) for d in keypoint_ds["position"].dims if d != "time")
+    assert plot_data.dim_labels[0] == label
+    np.testing.assert_array_equal(plot_data.data[:, 0], first.values)
 
 
 @pytest.mark.parametrize(
@@ -88,7 +92,7 @@ def test_unpinned_dims_never_reach_a_plot(keypoint_ds):
 )
 def test_picking_the_feature_reduces_it_to_something_plottable(keypoint_ds, feature):
     """Choosing the feature is what re-reduces the panel's stale selections."""
-    loader = XarrayLoader(keypoint_ds)
+    loader = SessionLoader.for_dataset(keypoint_ds)
     panel = _Panel(_FakeAppState(loader, {}))
 
     panel.set_panel_control("features", feature)
@@ -98,7 +102,7 @@ def test_picking_the_feature_reduces_it_to_something_plottable(keypoint_ds, feat
 
 def test_exactly_one_dim_is_left_free(keypoint_ds):
     """One free dim is the multi-trace case; two is the broken one."""
-    loader = XarrayLoader(keypoint_ds)
+    loader = SessionLoader.for_dataset(keypoint_ds)
     panel = _Panel(_FakeAppState(loader, {}))
     panel.set_panel_control("features", "position")
 
@@ -110,7 +114,7 @@ def test_exactly_one_dim_is_left_free(keypoint_ds):
 def test_a_forked_panel_is_reduced_on_its_first_render(keypoint_ds):
     """`_ensure_panel_state` forks the globals, which mirror whichever panel was
     edited last — so they can leave this one's feature wide open."""
-    loader = XarrayLoader(keypoint_ds)
+    loader = SessionLoader.for_dataset(keypoint_ds)
     app_state = _FakeAppState(loader, {})
     app_state.features_sel = "position"
     panel = _Panel(app_state)
@@ -122,7 +126,7 @@ def test_a_forked_panel_is_reduced_on_its_first_render(keypoint_ds):
 
 def test_a_pinned_dim_is_never_overridden(keypoint_ds):
     """Reducing must not undo a choice the user actually made."""
-    loader = XarrayLoader(keypoint_ds)
+    loader = SessionLoader.for_dataset(keypoint_ds)
     panel = _Panel(_FakeAppState(loader, {"keypoint": "tail", "individual": "b"}))
     panel.set_panel_control("features", "position")
 

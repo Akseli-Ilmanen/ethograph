@@ -80,7 +80,8 @@ ethograph/labels/
     ml.py, tsv_store.py, predictions.py, crowsetta_format.py, converters.py, export.py
 
 ethograph/io/
-    catalog.py                # DataCatalog + XarrayLoader/PynappleLoader
+    catalog.py                # DataCatalog + SessionLoader (the one loader, the one display shift)
+    query.py                  # The pynapple query layer: SessionTrials, TrialTreeStore/PynappleStore, select_info
     derived.py                # TracedArray + DerivedLoader (console features)
     trialtree.py              # TrialTree (xr.DataTree subclass)
     time_model.py             # TimeRange, RestrictionWindow, TimeSource, SourceCollection
@@ -146,13 +147,15 @@ ethograph_launcher.py         # The console scripts' entry, stdlib only: compile
 
 **The one clock rule** (docs: `advanced/time_slider_trial_session.md`): `app_state.display_basis` is `"session"` iff `slider_scope == "session"` and `navigate_mode` is not label/sequence; else `"trial"`. It is the authority on which clock the plot axis speaks: `VideoSync.frame_to_time`/`time_to_frame` speak it, audio indexes through `audio_display_offset()`, ephys through `ephys_display_offset()`, labels draw from `app_state.get_display_intervals()`.
 
-### Catalog + loader: `catalog.py`
+### Query layer + catalog + loader: `query.py`, `catalog.py`
 
-`DataCatalog` declares features, dimensions and streams; every `data_var` with a time dim and every pynapple `Tsd`/`TsdFrame`/`TsdTensor` is a feature. `DataLoader.select(feature, selections, t0, t1) → PlotData`, always in display coordinates; loaders ignore dims a feature lacks.
+**xarray is storage, pynapple is the query layer.** Above the file readers there is one interface: a store (`TrialTreeStore`, `PynappleStore`) answers `get(feature, pins, ep, trial)` with a `Tsd`/`TsdFrame` on the session clock whose column metadata carries the dim labels. **A window is a `nap.IntervalSet` in session time; the trials are one `SessionTrials`**, shared by the loader and `SourceCollection`. A session without a clock gets a synthetic one (trials stacked with a gap), flagged `inferred` and never written out as absolute times. No reader builds a window or a clock of its own per backend.
+
+`DataCatalog` declares features, dimensions and streams; every `data_var` with a time dim and every pynapple `Tsd`/`TsdFrame`/`TsdTensor` is a feature. `SessionLoader.select(feature, selections, t0, t1) → PlotData`, always in display coordinates; a selection key a feature has no dim for is ignored. **The shift between the plot axis and the session clock happens once, in `SessionLoader`** (`DisplayClock`, pulled per call); a per-trial read is `loader.at_trial(trial)`.
 
 - **A combo is named after the dim it selects from.** `INDIVIDUAL_DIMS` lists the spellings; read whichever a dataset uses via `catalog.individual_combo` / `app_state.selected_individual()` — never hardcode one.
 - **At most one free multi-value dim per panel** (`PanelStateMixin._sanitize_selections`). A saved `panel_layout` is untrusted and rebuilt on failure.
-- `PynappleLoader` holds no trial state; pynapple objects live in absolute session time and the loader bridges to display time. NWB loads via pynapple. **A pynapple feature's columns are a dim named in exactly one place** (`_column_axes()`).
+- **Combos come from metadata keys.** A `TsdFrame` whose column metadata tells its columns apart is selected by those keys, exactly like a `.nc` variable's dims; any other frame gets one dim for its columns, named in exactly one place (`query.column_dims`). Selecting by metadata value goes through `query.select_info` only. NWB loads via pynapple.
 
 ### Alignment: `nwb_alignment.py`
 

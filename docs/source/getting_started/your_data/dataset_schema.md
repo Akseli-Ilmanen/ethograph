@@ -254,6 +254,23 @@ Objects with identical column names share a single dropdown in the GUI.
 position = nap.TsdFrame(t=time_s, d=pos, columns=["x", "y", "z"])
 velocity = nap.TsdFrame(t=time_s, d=vel, columns=["x", "y", "z"])
 ```
+
+A frame with more than one dimension per column says so in its column
+metadata: each metadata key is a dropdown, named and used exactly like the
+dimension of an xarray variable. The keys must tell every column apart
+(numbers with a fraction, such as a firing rate, describe a column and are
+not offered); a frame whose metadata does not is selected by its column names.
+
+```python
+position = nap.TsdFrame(
+    t=time_s,
+    d=pos,  # shape: (n_time, 4)
+    metadata={
+        "individual": ["bird_0", "bird_0", "bird_1", "bird_1"],
+        "space": ["x", "y", "x", "y"],
+    },
+)
+```
 :::
 
 ::::

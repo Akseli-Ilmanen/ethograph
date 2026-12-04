@@ -1,8 +1,8 @@
 """A click snaps to the changepoints the clicked panel draws — and to nothing else.
 
 The lineplot draws a feature's changepoint masks at the panel's own keypoint /
-individual selections (``XarrayLoader.select``); a click snaps to
-``XarrayLoader.get_cp_times`` for the same feature and selections. Both read
+individual selections (``SessionLoader.select``); a click snaps to
+``SessionLoader.get_cp_times`` for the same feature and selections. Both read
 ``changepoint_fired``, so the two sets agree by construction. When they
 diverged — the snap set was the OR over *every* keypoint, individual and
 target feature — every click still snapped, just to marks the user could not
@@ -21,7 +21,7 @@ from ethograph.features.changepoints import (
     find_nearest_turning_points_binary,
 )
 from ethograph.io import schema
-from ethograph.io.catalog import XarrayLoader
+from ethograph.io.catalog import DisplayClock, SessionLoader
 from ethograph.labels.intervals import (
     HUMAN_CONFIDENCE,
     LABELING_AUTOMATED,
@@ -95,7 +95,7 @@ class TestDrawnIsSnapped:
 
     def test_lineplot_and_click_read_one_set(self):
         ds = _moll_like({0: (20, 60), 1: (90,), 2: (130, 170)})
-        loader = XarrayLoader(ds)
+        loader = SessionLoader.for_dataset(ds)
         selections = {"keypoint": "head", "individual": "bird_0"}
 
         drawn = loader.select("speed", selections).changepoints
@@ -112,7 +112,7 @@ class TestSelectionsPinTheMarks:
 
     def test_another_keypoints_mark_is_not_a_candidate(self):
         ds = _moll_like({0: (20, 60), 1: (90,), 2: (130, 170)})
-        loader = XarrayLoader(ds)
+        loader = SessionLoader.for_dataset(ds)
 
         head = loader.get_cp_times("speed", {"keypoint": "head", "individual": "bird_0"})
         beak = loader.get_cp_times("speed", {"keypoint": "beak", "individual": "bird_0"})
@@ -123,12 +123,12 @@ class TestSelectionsPinTheMarks:
     def test_a_free_dim_is_ored_across(self):
         """ "All" keypoints (the dim absent from the selections) shows every mark."""
         ds = _moll_like({0: (20,), 1: (90,), 2: (170,)})
-        every = XarrayLoader(ds).get_cp_times("speed", {"individual": "bird_0"})
+        every = SessionLoader.for_dataset(ds).get_cp_times("speed", {"individual": "bird_0"})
         np.testing.assert_allclose(every, TIME[[20, 90, 170]])
 
     def test_a_dim_the_mask_lacks_is_ignored(self):
         ds = _moll_like({0: (20,), 1: (90,)})
-        times = XarrayLoader(ds).get_cp_times("speed", {"keypoint": "head", "space": "x", "unit": "3"})
+        times = SessionLoader.for_dataset(ds).get_cp_times("speed", {"keypoint": "head", "space": "x", "unit": "3"})
         np.testing.assert_allclose(times, TIME[[90]])
 
     def test_coordless_dim_is_pinned_by_index(self):
@@ -145,7 +145,7 @@ class TestTargetFeature:
         ds = _moll_like({0: (20,)})
         other = _mask(("keypoint", "individual", "time"), (3, 1, T), 2, {0: (150,)}, target="heading")
         ds["heading_troughs"] = other
-        loader = XarrayLoader(ds)
+        loader = SessionLoader.for_dataset(ds)
         sel = {"keypoint": "beak", "individual": "bird_0"}
 
         np.testing.assert_allclose(loader.get_cp_times("speed", sel), TIME[[20]])
@@ -159,8 +159,8 @@ class TestTargetFeature:
 
     def test_window_and_display_offset(self):
         ds = _moll_like({0: (20, 60, 150)})
-        loader = XarrayLoader(ds)
-        loader.set_display_offset_provider(lambda: 0.1)
+        loader = SessionLoader.for_dataset(ds)
+        loader.set_clock(lambda: DisplayClock(0.1))
         sel = {"keypoint": "beak", "individual": "bird_0"}
 
         np.testing.assert_allclose(loader.get_cp_times("speed", sel), TIME[[20, 60, 150]] - 0.1)
@@ -169,7 +169,7 @@ class TestTargetFeature:
 
     def test_no_masks_is_empty(self):
         ds = xr.Dataset({"speed": ("time", np.zeros(T))}, coords={"time": TIME})
-        assert XarrayLoader(ds).get_cp_times("speed", {}).size == 0
+        assert SessionLoader.for_dataset(ds).get_cp_times("speed", {}).size == 0
 
 
 class TestTurningPointsHonourTheirParameters:

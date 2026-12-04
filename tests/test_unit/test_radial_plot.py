@@ -45,7 +45,7 @@ def state():
     import xarray as xr
 
     import ethograph as eto
-    from ethograph.io.catalog import XarrayLoader, catalog_from_xarray
+    from ethograph.io.catalog import SessionLoader, catalog_from_xarray
     from ethograph.io.derived import DerivedLoader
     from ethograph.io.time_model import TimeRange
 
@@ -70,7 +70,7 @@ def state():
     catalog = catalog_from_xarray(ds, eto.from_datasets([ds]))
 
     class _State:
-        data_loader = DerivedLoader(XarrayLoader(ds, catalog))
+        data_loader = DerivedLoader(SessionLoader.for_dataset(ds, catalog))
         window_bounds = TimeRange(0.0, 10.0)
         source_collection = None
 
@@ -220,7 +220,7 @@ def test_a_heading_only_in_a_later_dim_value_is_still_offered():
 
     import ethograph as eto
     from ethograph.gui.plots_radial import feature_angular_unit
-    from ethograph.io.catalog import XarrayLoader, catalog_from_xarray
+    from ethograph.io.catalog import SessionLoader, catalog_from_xarray
     from ethograph.io.derived import DerivedLoader
     from ethograph.io.time_model import TimeRange
 
@@ -235,7 +235,7 @@ def test_a_heading_only_in_a_later_dim_value_is_still_offered():
     catalog = catalog_from_xarray(ds, eto.from_datasets([ds]))
 
     class _State:
-        data_loader = DerivedLoader(XarrayLoader(ds, catalog))
+        data_loader = DerivedLoader(SessionLoader.for_dataset(ds, catalog))
         window_bounds = TimeRange(0.0, 10.0)
         source_collection = None
 

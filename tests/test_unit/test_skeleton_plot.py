@@ -19,7 +19,7 @@ from ethograph.gui.plots_skeleton import (
     skeleton_plot_types,
 )
 from ethograph.gui.pose_convert import COLOR_BY_INDIVIDUAL, COLOR_BY_KEYPOINT
-from ethograph.io.catalog import XarrayLoader, catalog_from_xarray
+from ethograph.io.catalog import SessionLoader, catalog_from_xarray
 from ethograph.io.derived import DerivedLoader
 from ethograph.io.time_model import TimeRange
 
@@ -48,7 +48,7 @@ def _state(ds: xr.Dataset):
     catalog = catalog_from_xarray(ds, eto.from_datasets([ds]))
 
     class _State:
-        data_loader = DerivedLoader(XarrayLoader(ds, catalog))
+        data_loader = DerivedLoader(SessionLoader.for_dataset(ds, catalog))
         window_bounds = TimeRange(0.0, 1.0)
 
     return _State()
@@ -408,3 +408,85 @@ def test_synced_skeleton_plots_share_one_view_and_unsynced_ones_do_not(moll2025_
     first.canvas.getPlotItem().vb.setRange(xRange=(100.0, 200.0), yRange=(300.0, 400.0), padding=0)
     first.view_changed.emit(first)
     assert second.capture_view_state() == before
+
+
+def _camera_centre(plot) -> np.ndarray:
+    centre = plot.canvas.opts["center"]
+    return np.array([centre.x(), centre.y(), centre.z()])
+
+
+def test_a_following_camera_stays_on_its_keypoint_and_keeps_the_users_pan(panel):
+    from ethograph.skeleton import camera
+
+    plot, ds = panel
+    plot.configure(view_3d=True)
+    if not plot.is_3d:
+        pytest.skip("no OpenGL canvas here")
+    nose = _pinned(ds, plot).sel(keypoint="nose", individual="a").transpose("time", "space").values
+    plot.camera_smooth.setValue(0.0)
+    plot.camera_centre_combo.setCurrentText("nose")
+    plot.camera_combo.setCurrentIndex(plot.camera_combo.findData(camera.FOLLOW))
+
+    plot.set_time(0.0)
+    np.testing.assert_allclose(_camera_centre(plot), nose[0], atol=1e-3)
+    plot.set_time(1.0)
+    np.testing.assert_allclose(_camera_centre(plot), nose[-1], atol=1e-3)
+
+    import pyqtgraph as pg
+
+    plot.canvas.setCameraPosition(pos=pg.Vector(*(nose[-1] + [1.0, 0.0, 0.0])))  # the user pans
+    plot.set_time(0.5)
+    np.testing.assert_allclose(_camera_centre(plot), nose[5] + [1.0, 0.0, 0.0], atol=1e-3)
+
+    settings = plot.skeleton_settings()
+    assert settings["camera"]["mode"] == camera.FOLLOW
+    np.testing.assert_allclose(settings["camera"]["view"]["offset"], [1.0, 0.0, 0.0], atol=1e-3)
+    plot.camera_combo.setCurrentIndex(0)
+    plot.apply_skeleton_settings(settings)
+    plot.set_time(0.0)
+    np.testing.assert_allclose(_camera_centre(plot), nose[0] + [1.0, 0.0, 0.0], atol=1e-3)
+
+
+def test_mesh_colour_choices_round_trip_and_set_the_opacity(panel):
+    from ethograph.gui.plots_skeleton import MESH_COLOR_CUSTOM
+
+    plot, _ = panel
+    plot.mesh_color_combo.setCurrentIndex(plot.mesh_color_combo.findData(MESH_COLOR_CUSTOM))
+    plot._mesh_custom_color = "#ff0000"
+    plot.mesh_opacity.setValue(0.5)
+    assert plot._mesh_rgba("a") == pytest.approx((1.0, 0.0, 0.0, 0.5))
+
+    settings = plot.skeleton_settings()
+    plot.mesh_color_combo.setCurrentIndex(0)
+    plot.mesh_opacity.setValue(1.0)
+    plot.apply_skeleton_settings(settings)
+    assert plot.mesh_color_combo.currentData() == MESH_COLOR_CUSTOM
+    assert plot._mesh_rgba("a") == pytest.approx((1.0, 0.0, 0.0, 0.5))
+
+
+def test_the_trajectory_draws_the_ticked_keypoints_and_colours_the_highlighted_stretch(panel):
+    plot, ds = panel
+    plot.configure(view_3d=False)
+    plot.set_trajectory_keypoints(["tail"])
+    plot.highlight_time_segment(0.25, 0.65, (255, 0, 0))
+    plain, highlighted = plot._trajectory_items
+    individual = plot.shown_individuals()[0]
+    path = _pinned(ds, plot).sel(keypoint="tail", individual=individual, space="x")
+    inside = path.sel(time=slice(0.25, 0.65)).values
+    assert set(highlighted.xData) == set(inside)
+    assert set(plain.xData) == set(path.values) - set(inside[1:-1])
+    assert highlighted.opts["pen"].color().getRgb()[:3] == (255, 0, 0)
+
+    plot.clear_time_highlight()
+    plot.set_trajectory_keypoints(["tail", "nose"])
+    nose = _pinned(ds, plot).sel(keypoint="nose", individual=individual, space="x")
+    assert set(plain.xData) == set(path.values) | set(nose.values)
+
+    # Only the stretch around the marker, when asked.
+    plot.set_time(0.5)
+    plot.trajectory_window.setValue(0.15)
+    near = slice(0.35, 0.65)
+    assert set(plain.xData) == set(path.sel(time=near).values) | set(nose.sel(time=near).values)
+
+    plot.set_trajectory_keypoints([])
+    assert len(plain.xData) == 0

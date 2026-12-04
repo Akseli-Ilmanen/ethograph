@@ -232,9 +232,10 @@ def _trial_extent(session: Session, trial: int | str) -> tuple[float, float]:
             raise ValueError(f"{session.id} trial {trial}: no time coord to place the video against")
         time = np.asarray(coord.values, dtype=float)
         return float(time[0]), float(time[-1])
-    window = next(session.trial_windows([trial]))
-    assert window.t0 is not None and window.t1 is not None
-    return 0.0, float(window.t1 - window.t0)
+    trials = session.result.data_loader.trials
+    if trials is None:
+        raise ValueError(f"{session.id} trial {trial}: no trial timing to place the video against")
+    return 0.0, trials.duration(trial)
 
 
 def plan_videos(config: SegmentConfig, sessions: list[Session], classes: ClassTable) -> list[VideoRecord]:

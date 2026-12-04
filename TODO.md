@@ -30,3 +30,9 @@ If your `NWB` files contains pose or spike times, you can visualize them for fre
 14) add documentation for ephys functionality -> move parts out of ephys.md, separate IO and tools section
 
 15) Mesh visualisation (`ethograph/skeleton/mesh.py`, `gui/plots_skeleton.py`, `projects/crowlab/meshes/`) is a stopgap, likely to be replaced: it re-fits the mesh to the keypoints every frame (Umeyama + median scale), which is only an approximation. Replace with a stored rigid fit of the template (per-animal scale + per-frame pose saved once, not re-approximated at draw time). Parts of the current commit (PLY reader, landmarks files, meshes folder) will likely be kept or redone.
+
+16) Classroom: open a Google Colab notebook from the GUI. Tested with students: the major hassle was installing Python, getting an IDE and installing notebooks, which differed a lot across machines. From the GUI, the user opens a Colab notebook with the data they currently have open, and makes plots there.
+- Classroom setup has the user define a folder that is not `~/.ethograph`; it gets something like a `code/` folder where the scripts and the Colab notebook are saved.
+- The notebook/scripts include typical analyses with movement and pynapple: visualise an example speed trajectory or position (see the movement docs examples), pynapple perievent around the labels the user placed.
+
+17) Classroom: batch tag detection. Right now animal tracking with the tags works per video separately, with separate saved `.nc` files. Users who loaded multiple videos from multiple trials in the GUI should get a batch tag detection mode, one file to store the result, and some example scripts for what they can do with it.

@@ -21,7 +21,8 @@ from typing import Sequence
 import numpy as np
 
 from ethograph.features.columns import column_name, parse_column_name
-from ethograph.io.catalog import INDIVIDUAL_DIMS, KEYPOINT_DIMS, SPACE_DIM
+from ethograph.io.catalog import INDIVIDUAL_DIMS, KEYPOINT_DIMS
+from ethograph.io.query import SPACE_DIM
 
 SELF_TOKEN = "self"
 """The sample's own individual, as the layout spells it (``samples.SELF_TOKEN``)."""

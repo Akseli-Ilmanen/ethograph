@@ -44,6 +44,8 @@ def test_each_prediction_file_gets_one_panel_on_top(moll2025_gui):
 class _Store:
     """A run folder's store, reduced to the curve it draws."""
 
+    folder = Path("labels/predictions_run_a")
+
     def __init__(self, time, confidence):
         self._curve = (time, confidence)
 
@@ -101,6 +103,31 @@ def test_prediction_panel_is_a_strip_without_a_time_axis(moll2025_gui):
     (panel,) = meta.plot_container.prediction_panels()
     assert not panel.plot_item.getAxis("bottom").isVisible()
     assert panel.vb.viewRange()[1] == [0.0, 1.0]
+
+
+def test_differences_from_the_working_labels_are_marked_on_the_panel(moll2025_gui):
+    """A set equal to the labels is unmarked; one whose boundaries moved is, until the checkbox is off."""
+    _viewer, meta = moll2025_gui
+    labels = meta.labels_widget
+    io = labels.io_widget
+    io.pred_load_mode = lambda: "overlay"
+    io.pred_differences_checkbox.setChecked(True)
+    truth = meta.app_state._all_labels_df
+    assert not meta.app_state.label_intervals.empty, "the fixture's first trial has no labels to differ from"
+    moved = truth.copy()
+    moved["onset_s"] = moved["onset_s"] + 0.05
+    moved["offset_s"] = moved["offset_s"] + 0.05
+
+    labels._finish_predictions_import(truth.copy(), None, Path("same_predictions.tsv"))
+    labels._finish_predictions_import(moved, None, Path("moved_predictions.tsv"))
+    QApplication.processEvents()
+
+    same_panel, moved_panel = meta.plot_container.prediction_panels()
+    assert same_panel._difference_items == []
+    assert moved_panel._difference_items
+
+    io.pred_differences_checkbox.setChecked(False)
+    assert moved_panel._difference_items == []
 
 
 def _write_run(folder: Path, rows) -> Path:

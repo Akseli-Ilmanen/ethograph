@@ -5,14 +5,9 @@ import pynapple as nap
 import pytest
 
 from ethograph.io import schema
-from ethograph.io.catalog import (
-    PynappleLoader as PynappleStore,
-)
-from ethograph.io.catalog import (
-    _column_axes,
-    catalog_from_pynapple,
-)
+from ethograph.io.catalog import DisplayClock, SessionLoader, catalog_from_pynapple
 from ethograph.io.pynapple import detect_trials
+from ethograph.io.query import column_dims
 
 # ---------------------------------------------------------------------------
 # Fixtures
@@ -73,8 +68,8 @@ def test_shared_columns_merged():
         "position": nap.TsdFrame(t=t, d=np.random.randn(100, 2), columns=["ch1", "ch2"]),
         "velocity": nap.TsdFrame(t=t, d=np.random.randn(100, 2), columns=["ch1", "ch2"]),
     }
-    axes = _column_axes(objs)
-    assert axes["position"].dim == axes["velocity"].dim == "columns"
+    axes = column_dims(objs)
+    assert axes["position"][0] == axes["velocity"][0] == "columns"
 
 
 def test_xyz_columns_are_the_space_dim():
@@ -85,9 +80,9 @@ def test_xyz_columns_are_the_space_dim():
         "position": nap.TsdFrame(t=t, d=np.random.randn(100, 3), columns=["x", "y", "z"]),
         "velocity": nap.TsdFrame(t=t, d=np.random.randn(100, 3), columns=["x", "y", "z"]),
     }
-    axes = _column_axes(objs)
-    assert axes["position"].dim == axes["velocity"].dim == "space"
-    assert axes["position"].labels == ("x", "y", "z")
+    axes = column_dims(objs)
+    assert axes["position"][0] == axes["velocity"][0] == "space"
+    assert list(objs["position"].get_info("space")) == ["x", "y", "z"]
 
 
 def test_different_columns_stay_separate():
@@ -97,8 +92,8 @@ def test_different_columns_stay_separate():
         "position": nap.TsdFrame(t=t, d=np.random.randn(100, 3), columns=["x", "y", "z"]),
         "emg": nap.TsdFrame(t=t, d=np.random.randn(100, 2), columns=["ch1", "ch2"]),
     }
-    axes = _column_axes(objs)
-    assert axes["position"].dim != axes["emg"].dim
+    axes = column_dims(objs)
+    assert axes["position"][0] != axes["emg"][0]
 
 
 def test_single_tsdframe_keeps_prefixed_dim():
@@ -107,8 +102,8 @@ def test_single_tsdframe_keeps_prefixed_dim():
     objs = {
         "velocity": nap.TsdFrame(t=t, d=np.random.randn(100, 3), columns=["a", "b", "c"]),
     }
-    axes = _column_axes(objs)
-    assert axes["velocity"].dim == "velocity_columns"
+    axes = column_dims(objs)
+    assert axes["velocity"][0] == "velocity_columns"
 
 
 def test_tsdtensor_gets_a_column_axis():
@@ -116,9 +111,9 @@ def test_tsdtensor_gets_a_column_axis():
     pin one column instead of being stuck on all of them."""
     t = np.linspace(0, 10, 100)
     objs = {"frames": nap.TsdTensor(t=t, d=np.random.randn(100, 2, 3))}
-    axis = _column_axes(objs)["frames"]
-    assert axis.dim == "frames_columns"
-    assert axis.labels == ("0", "1", "2", "3", "4", "5")
+    assert column_dims(objs)["frames"] == ["frames_columns"]
+    dims = SessionLoader.for_pynapple(objs).feature_dims("frames")
+    assert dims == {"frames_columns": ["0", "1", "2", "3", "4", "5"]}
 
 
 # ---------------------------------------------------------------------------
@@ -156,7 +151,7 @@ def test_catalog_combos_match_loader_dims(multi_tsdframe_data):
     loader reads is one the "All" checkbox cannot free.
     """
     cat = catalog_from_pynapple(multi_tsdframe_data)
-    store = PynappleStore(multi_tsdframe_data, cat)
+    store = SessionLoader.for_pynapple(multi_tsdframe_data, cat)
     for feature in cat.features:
         for dim in store.feature_dims(feature):
             assert dim in cat.combos, f"{feature}: dim {dim!r} has no combo"
@@ -182,19 +177,19 @@ def test_catalog_skips_intervalset(simple_nap_data):
 
 
 def test_store_features(multi_tsdframe_data):
-    store = PynappleStore(multi_tsdframe_data)
+    store = SessionLoader.for_pynapple(multi_tsdframe_data)
     assert set(store.features) == {"position", "velocity", "speed"}
 
 
 def test_store_dims_shared(multi_tsdframe_data):
-    store = PynappleStore(multi_tsdframe_data)
+    store = SessionLoader.for_pynapple(multi_tsdframe_data)
     assert "space" in store.dims
     assert list(store.dims["space"]) == ["x", "y", "z"]
     assert "individual" in store.dims
 
 
 def test_store_get_type_vars(multi_tsdframe_data):
-    store = PynappleStore(multi_tsdframe_data)
+    store = SessionLoader.for_pynapple(multi_tsdframe_data)
     tvd = store.get_type_vars()
     assert "features" in tvd
     assert "space" in tvd
@@ -203,7 +198,7 @@ def test_store_get_type_vars(multi_tsdframe_data):
 
 def test_store_select_tsd(multi_tsdframe_data):
     """Selecting a Tsd feature returns 1-D data."""
-    store = PynappleStore(multi_tsdframe_data)
+    store = SessionLoader.for_pynapple(multi_tsdframe_data)
     pd = store.select("speed", {}, t0=0.0, t1=10.0)
     assert pd is not None
     assert pd.data.ndim == 1
@@ -212,7 +207,7 @@ def test_store_select_tsd(multi_tsdframe_data):
 
 def test_store_select_tsdframe_all_columns(multi_tsdframe_data):
     """Without column selection, TsdFrame returns 2-D data."""
-    store = PynappleStore(multi_tsdframe_data)
+    store = SessionLoader.for_pynapple(multi_tsdframe_data)
     pd = store.select("position", {}, t0=0.0, t1=10.0)
     assert pd is not None
     assert pd.data.ndim == 2
@@ -222,7 +217,7 @@ def test_store_select_tsdframe_all_columns(multi_tsdframe_data):
 
 def test_store_select_tsdframe_single_column(multi_tsdframe_data):
     """With column selection, TsdFrame returns 1-D data."""
-    store = PynappleStore(multi_tsdframe_data)
+    store = SessionLoader.for_pynapple(multi_tsdframe_data)
     pd = store.select("position", {"space": "x"}, t0=0.0, t1=10.0)
     assert pd is not None
     assert pd.data.ndim == 1
@@ -234,7 +229,7 @@ def test_store_select_ignores_a_dim_the_feature_lacks(multi_tsdframe_data):
     pinned after the user had set it to "All"."""
     data = dict(multi_tsdframe_data)
     data["emg"] = nap.TsdFrame(t=data["position"].t, d=np.random.randn(1000, 2), columns=["x", "q"])
-    store = PynappleStore(data)
+    store = SessionLoader.for_pynapple(data)
     # 'emg_columns' belongs to emg, not to position: position's own dim is free.
     pd = store.select("position", {"emg_columns": "x", "individual": "individual_0"}, t0=0.0, t1=10.0)
     assert pd is not None
@@ -247,7 +242,7 @@ def test_store_select_numeric_column_from_combo_string(multi_tsdframe_data):
     as a string even for numeric columns — it must still pin."""
     data = dict(multi_tsdframe_data)
     data["emg"] = nap.TsdFrame(t=data["position"].t, d=np.random.randn(1000, 3), columns=[0, 1, 2])
-    store = PynappleStore(data)
+    store = SessionLoader.for_pynapple(data)
     assert store.feature_dims("emg") == {"emg_columns": ["0", "1", "2"]}
     pd = store.select("emg", {"emg_columns": "1"}, t0=0.0, t1=10.0)
     assert pd is not None
@@ -276,7 +271,7 @@ def test_pose_column_dim_is_the_shared_space_dim(pose_nap_data):
     combo serves both — two combos over one axis is what let the pinned one win
     while the user was clicking "All" on the other."""
     data, cat = pose_nap_data
-    store = PynappleStore(data, cat)
+    store = SessionLoader.for_pynapple(data, cat)
     assert store.feature_dims("pose_estimation") == {"space": ["x", "y"], "keypoint": ["nose", "tail"]}
     assert store.feature_dims("centroid") == {"space": ["x", "y"]}
     assert "columns" not in cat.combos
@@ -285,7 +280,7 @@ def test_pose_column_dim_is_the_shared_space_dim(pose_nap_data):
 def test_pose_all_columns_with_keypoint_pinned(pose_nap_data):
     """Keypoint pinned, column dim on "All" → one curve per column."""
     data, cat = pose_nap_data
-    store = PynappleStore(data, cat)
+    store = SessionLoader.for_pynapple(data, cat)
     pinned = store.select("pose_estimation", {"keypoint": "nose", "space": "x"}, t0=0.0, t1=5.0)
     assert pinned.data.ndim == 1
     freed = store.select("pose_estimation", {"keypoint": "nose"}, t0=0.0, t1=5.0)
@@ -296,7 +291,7 @@ def test_pose_all_columns_with_keypoint_pinned(pose_nap_data):
 def test_pose_all_keypoints_with_column_pinned(pose_nap_data):
     """Column pinned, keypoint dim on "All" → one curve per keypoint."""
     data, cat = pose_nap_data
-    store = PynappleStore(data, cat)
+    store = SessionLoader.for_pynapple(data, cat)
     pd = store.select("pose_estimation", {"space": "x"}, t0=0.0, t1=5.0)
     assert pd.data.shape[1] == 2
     assert pd.dim_labels == ["nose", "tail"]
@@ -304,7 +299,7 @@ def test_pose_all_keypoints_with_column_pinned(pose_nap_data):
 
 def test_store_select_with_time_window(multi_tsdframe_data):
     """Narrower time window restricts the returned data (time stays absolute)."""
-    store = PynappleStore(multi_tsdframe_data)
+    store = SessionLoader.for_pynapple(multi_tsdframe_data)
     full = store.select("speed", {}, t0=0.0, t1=10.0)
     windowed = store.select("speed", {}, t0=2.0, t1=5.0)
     assert windowed is not None
@@ -322,7 +317,7 @@ def test_store_absolute_time():
     speed = nap.Tsd(t=t, d=np.random.randn(len(t)), time_support=trials)
     data = {"speed": speed}
 
-    store = PynappleStore(data)
+    store = SessionLoader.for_pynapple(data)
     pd = store.select("speed", {}, t0=100.0, t1=110.0)
     assert pd is not None
     assert pd.time[0] >= 100.0 - 0.1
@@ -334,7 +329,7 @@ def test_store_absolute_time():
 
 
 def test_store_select_nonexistent_feature(multi_tsdframe_data):
-    store = PynappleStore(multi_tsdframe_data)
+    store = SessionLoader.for_pynapple(multi_tsdframe_data)
     assert store.select("nonexistent", {}, t0=0.0, t1=10.0) is None
 
 
@@ -351,7 +346,7 @@ def test_store_select_sparse_changepoints():
         source_label=["unit_0"],
     )
 
-    store = PynappleStore({"speed": speed, "cps": group})
+    store = SessionLoader.for_pynapple({"speed": speed, "cps": group})
     pd = store.select("speed", {}, t0=0.0, t1=10.0)
     assert pd is not None
     assert pd.changepoints is not None
@@ -377,7 +372,7 @@ def test_store_select_dense_tsd_changepoints():
         source_label=["unit_0"],
     )
 
-    store = PynappleStore({"speed": speed, "cps": group})
+    store = SessionLoader.for_pynapple({"speed": speed, "cps": group})
     pd = store.select("speed", {}, t0=0.0, t1=10.0)
     assert pd is not None
     assert pd.changepoints is not None
@@ -404,7 +399,7 @@ def test_store_get_cp_times_sparse():
         source_label=["unit_0"],
     )
 
-    store = PynappleStore({"speed": speed, "cps": group})
+    store = SessionLoader.for_pynapple({"speed": speed, "cps": group})
     result = store.get_cp_times("speed", t0=0.0, t1=10.0)
     assert len(result) == 3
     np.testing.assert_allclose(result, cp_times, atol=1e-6)
@@ -412,7 +407,7 @@ def test_store_get_cp_times_sparse():
 
 def test_store_get_cp_times_no_changepoints():
     t = np.linspace(0, 10, 1000)
-    store = PynappleStore({"speed": nap.Tsd(t=t, d=np.random.randn(1000))})
+    store = SessionLoader.for_pynapple({"speed": nap.Tsd(t=t, d=np.random.randn(1000))})
     result = store.get_cp_times("speed", t0=0.0, t1=10.0)
     assert len(result) == 0
 
@@ -424,7 +419,7 @@ def test_store_get_cp_times_no_changepoints():
 
 def test_select_without_provider_is_absolute(simple_nap_data):
     """No provider installed -> pure absolute-time access, as before."""
-    loader = PynappleStore(simple_nap_data)
+    loader = SessionLoader.for_pynapple(simple_nap_data)
     plot_data = loader.select("speed", {}, t0=15.0, t1=25.0)
     assert plot_data is not None
     assert plot_data.time[0] >= 15.0 - 1e-9
@@ -432,8 +427,8 @@ def test_select_without_provider_is_absolute(simple_nap_data):
 
 def test_select_with_offset_rebases_to_display_time(simple_nap_data):
     """A trial-local query is shifted into absolute time and back."""
-    loader = PynappleStore(simple_nap_data)
-    loader.set_display_offset_provider(lambda: 15.0)  # trial 2 starts at 15 s
+    loader = SessionLoader.for_pynapple(simple_nap_data)
+    loader.set_clock(lambda: DisplayClock(15.0))  # trial 2 starts at 15 s
 
     plot_data = loader.select("speed", {}, t0=0.0, t1=10.0)
     assert plot_data is not None
@@ -441,7 +436,7 @@ def test_select_with_offset_rebases_to_display_time(simple_nap_data):
     assert plot_data.time[-1] <= 10.0 + 1e-9
 
     # Same span queried absolute must give identical values.
-    loader.set_display_offset_provider(None)
+    loader.set_clock(None)
     absolute = loader.select("speed", {}, t0=15.0, t1=25.0)
     np.testing.assert_array_equal(np.asarray(plot_data.data), np.asarray(absolute.data))
     np.testing.assert_allclose(np.asarray(plot_data.time) + 15.0, np.asarray(absolute.time))
@@ -450,8 +445,8 @@ def test_select_with_offset_rebases_to_display_time(simple_nap_data):
 def test_offset_is_pulled_per_call(simple_nap_data):
     """The provider is consulted on every select, so trial changes need no re-sync."""
     offset = {"value": 0.0}
-    loader = PynappleStore(simple_nap_data)
-    loader.set_display_offset_provider(lambda: offset["value"])
+    loader = SessionLoader.for_pynapple(simple_nap_data)
+    loader.set_clock(lambda: DisplayClock(offset["value"]))
 
     first_trial = loader.select("speed", {}, t0=0.0, t1=10.0)
     offset["value"] = 15.0
@@ -472,7 +467,7 @@ def test_get_cp_times_with_offset():
         source_label=["unit_0"],
     )
 
-    loader = PynappleStore({"speed": speed, "cps": group})
-    loader.set_display_offset_provider(lambda: 15.0)
+    loader = SessionLoader.for_pynapple({"speed": speed, "cps": group})
+    loader.set_clock(lambda: DisplayClock(15.0))
     result = loader.get_cp_times("speed", t0=0.0, t1=10.0)
     np.testing.assert_allclose(result, cp_times - 15.0, atol=1e-6)

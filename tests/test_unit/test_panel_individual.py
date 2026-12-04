@@ -142,7 +142,7 @@ def two_bird_state(app_state, monkeypatch):
     import xarray as xr
 
     import ethograph as eto
-    from ethograph.io.catalog import XarrayLoader, catalog_from_xarray
+    from ethograph.io.catalog import SessionLoader, catalog_from_xarray
     from ethograph.io.derived import DerivedLoader
     from ethograph.io.time_model import TimeRange
 
@@ -167,7 +167,7 @@ def two_bird_state(app_state, monkeypatch):
     )
     catalog = catalog_from_xarray(ds, eto.from_datasets([ds]))
     app_state.ds = ds
-    app_state.data_loader = DerivedLoader(XarrayLoader(ds, catalog))
+    app_state.data_loader = DerivedLoader(SessionLoader.for_dataset(ds, catalog))
     monkeypatch.setattr(type(app_state), "window_bounds", property(lambda _self: TimeRange(0.0, 10.0)))
     app_state.set_key_sel("individuals", "bird_1")
     return app_state

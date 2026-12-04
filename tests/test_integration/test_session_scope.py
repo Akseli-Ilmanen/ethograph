@@ -208,7 +208,9 @@ def test_gap_run_keeps_marker_advancing_past_trial_end(qapp, app_state):
     from ethograph.io.time_model import SourceCollection
 
     sc = SourceCollection()
-    sc.set_trials(ids=[1, 2], starts=[0.0, 20.0], stops=[10.0, 30.0])
+    from ethograph.io.query import SessionTrials
+
+    sc.set_trials(SessionTrials.from_intervals([1, 2], [0.0, 20.0], [10.0, 30.0]))
     app_state.source_collection = sc
     app_state.slider_scope = "session"
     app_state.navigate_mode = "trial"

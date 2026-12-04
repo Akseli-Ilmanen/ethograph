@@ -13,8 +13,7 @@ from ethograph.io.catalog import (
     DataCatalog,
     DataLoader,
     PlotData,
-    PynappleLoader,
-    XarrayLoader,
+    SessionLoader,
     catalog_from_pynapple,
     catalog_from_xarray,
 )

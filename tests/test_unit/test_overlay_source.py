@@ -98,6 +98,11 @@ class TestOverlayDataset:
         points, boxes, _ = poses_ds_to_points(out)
         assert boxes is not None and boxes.shape == (2 * T, 4, 4)
 
+    def test_a_position_with_a_z_axis_is_drawn_from_its_x_and_y(self):
+        ds = xr.Dataset({"position": _pos(100.0, 200.0).reindex(space=["x", "y", "z"])})
+        points, _, _ = poses_ds_to_points(overlay_dataset(ds, None, "position", None))
+        np.testing.assert_array_equal(points[:, 2:], np.tile([200.0, 100.0], (T * 2, 1)))
+
     def test_camera_is_required_when_the_dim_exists(self):
         stacked = xr.concat([_pos(1.0, 1.0), _pos(2.0, 2.0)], dim=xr.DataArray(["a", "b"], dims="camera"))
         with pytest.raises(KeyError):

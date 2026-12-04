@@ -8,6 +8,7 @@ from ethograph.io.nwb_alignment import (
     TableAlignment,
     _build_trials_ep,
 )
+from ethograph.io.query import SessionTrials
 from ethograph.io.time_model import (
     infer_slider_range,
 )
@@ -156,7 +157,7 @@ class TestInferSliderRange:
         )
         alignment = TableAlignment(df)
         sc = SourceCollection()
-        sc.set_trials([1, 2], [0.0, 10.0], [5.0, 25.0])
+        sc.set_trials(SessionTrials.from_intervals([1, 2], [0.0, 10.0], [5.0, 25.0]))
         scope, tr = infer_slider_range(alignment, 2, sc)
         assert scope == "session"
         assert tr is not None

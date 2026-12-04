@@ -35,8 +35,15 @@ import ethograph as eto
 from ethograph.gui.file_dialogs import browse_open_dir
 from ethograph.gui.notify import notify, notify_dialog
 from ethograph.gui.pose_convert import individual_color_map
-from ethograph.io.catalog import INDIVIDUAL_DIMS, ComboSpec, XarrayLoader, catalog_from_xarray
-from ethograph.io.data_loader import AmbiguousSessionError, load_features_dataset
+from ethograph.io.catalog import (
+    INDIVIDUAL_DIMS,
+    SESSION_CLOCK,
+    ComboSpec,
+    DisplayClock,
+    SessionLoader,
+    catalog_from_xarray,
+)
+from ethograph.io.data_loader import AmbiguousSessionError, load_features_dataset, tree_loader
 from ethograph.io.derived import DerivedLoader
 from ethograph.io.image_sequence import media_exists
 from ethograph.io.plot_sources import FileSource
@@ -45,6 +52,7 @@ from ethograph.io.time_model import compute_trial_video_bounds
 from ethograph.io.trialtree import TrialTree
 from ethograph.io.video_feature_files import VideoFeatureFiles, attach_video_features, feature_name_for
 from ethograph.labels.intervals import get_interval_bounds, select_subject
+from ethograph.labels.review_metrics import difference_spans, run_tolerance_s
 from ethograph.utils.qt import (
     ElidedDelegate,
     find_combo_index,
@@ -639,6 +647,7 @@ class DataWidget(QWidget):
         self.active_radial_plot: RadialPlot | None = None
         self._radial_signals_connected = False
         self.skeleton_plots: list[SkeletonPlot] = []
+        self._label_highlight_connected = False
         self.active_skeleton_plot: SkeletonPlot | None = None
         self._skeleton_signals_connected = False
         #: While True, trial changes skip video/extra-camera/pose loading —
@@ -1111,6 +1120,8 @@ class DataWidget(QWidget):
         downsample_factor = self.io_widget.get_downsample_factor()
         if downsample_factor is not None and ctx.dt is not None:
             ctx.dt = eto.downsample_trialtree(ctx.dt, downsample_factor)
+            if ctx.result.data_loader is not None:
+                ctx.result.data_loader = ctx.result.data_loader.with_tree(ctx.dt)
             ctx.downsample_factor = downsample_factor
             logger.info("Downsampled data by factor %d", downsample_factor)
 
@@ -1122,10 +1133,8 @@ class DataWidget(QWidget):
 
         store = ctx.result.data_loader
         if store is None:
-            from ethograph.io.catalog import XarrayLoader, catalog_from_xarray
-
             cat = catalog_from_xarray(ctx.ds, ctx.dt)
-            store = XarrayLoader(ctx.ds, cat)
+            store = SessionLoader.for_dataset(ctx.ds, cat)
         ctx.data_loader = store
 
     def _phase_validate(self, ctx: _LoadContext) -> None:
@@ -1204,7 +1213,7 @@ class DataWidget(QWidget):
         # not the user ever opens the console (DerivedLoader forwards everything
         # it does not define to the real loader).
         self.app_state.data_loader = DerivedLoader(ctx.data_loader) if ctx.data_loader is not None else None
-        self._install_display_offset_provider()
+        self._install_display_clock()
 
         # Set trials_sel early so _expand_mics_with_channels / get_media
         # can resolve filenames during UI creation.
@@ -1899,7 +1908,7 @@ class DataWidget(QWidget):
         app_state = self.app_state
         dt = getattr(app_state, "dt", None)
         store = app_state.data_loader
-        if dt is None or store is None or not hasattr(store, "update_ds") or getattr(dt, "_is_continuous", False):
+        if dt is None or store is None or getattr(dt, "_is_continuous", False):
             notify("Saving the envelope as a feature requires an xarray (.nc) dataset.", "warning")
             return None
 
@@ -1952,7 +1961,7 @@ class DataWidget(QWidget):
         trials_sel = app_state.trials_sel
         if trials_sel is not None:
             app_state.ds = dt.trial(trials_sel)
-            store.update_ds(app_state.ds)
+        store.invalidate()
 
         self._register_feature(feature_name)
         return feature_name
@@ -1980,7 +1989,7 @@ class DataWidget(QWidget):
         dt = getattr(app_state, "dt", None)
         store = app_state.data_loader
         align = getattr(app_state, "nwb_alignment", None)
-        if dt is None or store is None or not hasattr(store, "update_ds") or getattr(dt, "_is_continuous", False):
+        if dt is None or store is None or getattr(dt, "_is_continuous", False):
             notify("Video features need an xarray (.nc) dataset with trials.", "warning")
             return []
         if align is None:
@@ -2013,7 +2022,7 @@ class DataWidget(QWidget):
 
         if app_state.trials_sel is not None:
             app_state.ds = dt.trial(app_state.trials_sel)
-            store.update_ds(app_state.ds)
+        store.invalidate()
         for name in attached:
             self._register_feature(name)
         self.meta_widget.refresh_source_popup()
@@ -2068,7 +2077,7 @@ class DataWidget(QWidget):
         app_state = self.app_state
         app_state.ds = app_state.dt.trial(app_state.trials_sel)
         self.catalog = catalog_from_xarray(app_state.ds, app_state.dt)
-        self._serve_loader(XarrayLoader(app_state.ds, self.catalog))
+        self._serve_loader(tree_loader(app_state.dt, self.catalog, app_state.nwb_alignment))
 
     def reload_dataset(self) -> bool:
         """Re-read the dataset file under the live window: new data, same setup.
@@ -2119,7 +2128,7 @@ class DataWidget(QWidget):
                 dt = eto.downsample_trialtree(dt, app_state.downsample_factor_used)
             app_state.dt = dt
             app_state.ds = dt.trial(app_state.trials_sel)
-            loader = XarrayLoader(app_state.ds, self.catalog)
+            loader = result.data_loader.with_tree(dt)
         else:
             loader = result.data_loader
         app_state.source_collection = result.source_collection
@@ -2144,7 +2153,11 @@ class DataWidget(QWidget):
         app_state.data_loader = DerivedLoader(base_loader)
         for feature in (derived or {}).values():
             app_state.data_loader.register(feature)
-        self._install_display_offset_provider()
+        # The axis and the store place the trials with one and the same object.
+        collection = getattr(app_state, "source_collection", None)
+        if collection is not None and base_loader.trials is not None:
+            collection.set_trials(base_loader.trials)
+        self._install_display_clock()
 
         self._rebuild_coord_controls()
         # The panels' own selections were valid for the previous data; one that
@@ -3085,52 +3098,22 @@ class DataWidget(QWidget):
 
         return missing
 
-    def _install_display_offset_provider(self) -> None:
-        """Give the loader its display→native clock bridge, per backend.
+    def _install_display_clock(self) -> None:
+        """Tell the loader which clock the plot axis speaks.
 
-        The offset is *pulled* per select call, so trial and scope changes
-        need no re-sync. Pynapple data is natively session-absolute, xarray
-        natively trial-local — each gets the provider that shifts a
-        display-clock query into its own clock.
+        The clock is *pulled* per select call, so trial and scope changes need
+        no re-sync. One provider for every backend: the store behind the
+        loader is on the session clock whatever file it reads.
         """
         loader = self.app_state.data_loader
-        if loader is None or not hasattr(loader, "set_display_offset_provider"):
-            return
-        if getattr(loader, "backend", None) == "pynapple":
-            loader.set_display_offset_provider(self._pynapple_display_offset)
-        else:
-            loader.set_display_offset_provider(self._xarray_display_offset)
+        if loader is not None:
+            loader.set_clock(self._display_clock)
 
-    def _trial_session_start(self) -> float:
-        sc = getattr(self.app_state, "source_collection", None)
-        trial = getattr(self.app_state, "trials_sel", None)
-        if sc is None or trial is None:
-            return 0.0
-        return float(sc.to_session(trial, 0.0))
-
-    def _pynapple_display_offset(self) -> float:
-        """Display→absolute offset for the pynapple loader.
-
-        Pynapple sources are session-absolute, so trial-basis queries shift
-        forward by the current trial's session start; in session basis the
-        axis already matches. The basis itself comes from
-        ``app_state.display_basis`` — never re-derived here.
-        """
+    def _display_clock(self) -> DisplayClock:
+        """The plot axis's clock, as ``app_state.display_basis`` decides it — never re-derived here."""
         if self.app_state.display_basis == "session":
-            return 0.0
-        return self._trial_session_start()
-
-    def _xarray_display_offset(self) -> float:
-        """Display→trial-local offset for the xarray loader.
-
-        Xarray time coords are trial-local, so session-basis queries shift
-        back by the trial's session start — the current trial renders at its
-        true session position (other trials are simply absent; multi-trial
-        stitching is out of scope, see the time-slider docs).
-        """
-        if self.app_state.display_basis != "session":
-            return 0.0
-        return -self._trial_session_start()
+            return SESSION_CLOCK
+        return self.app_state.data_loader.trial_clock(getattr(self.app_state, "trials_sel", None))
 
     def _build_trial_alignment(self, trial_id) -> None:
         self.app_state.trial_alignment = compute_trial_video_bounds(
@@ -3165,11 +3148,7 @@ class DataWidget(QWidget):
 
         self.pose_frame_path = self.app_state.ds.attrs.get("frame_path")
 
-        # Update data_loader (xarray only: swap the backing dataset)
-        store = self.app_state.data_loader
         trial_idx = self.app_state.trials.index(trials_sel)
-        if store is not None and hasattr(store, "update_ds"):
-            store.update_ds(self.app_state.ds)
 
         # Sync SourceCollection trial index for time-range queries
         sc = getattr(self.app_state, "source_collection", None)
@@ -3314,12 +3293,44 @@ class DataWidget(QWidget):
             if panel.prediction_path in sets
         }
         self.labels_widget.plot_all_labels(intervals_df, prediction_dfs)
+        self._update_prediction_differences(prediction_panels, sets)
+
+    def _update_prediction_differences(self, panels: list, sets: dict) -> None:
+        """Mark, on each prediction panel, where its set and the trial's working labels differ.
+
+        Compared per panel for the individual it shows, on the trial clock,
+        then shifted once onto the plot axis. Nothing is marked for a set
+        with classes of its own (its ids are not the session's) or in a trial
+        without labels (no ground truth to differ from).
+        """
+        state = self.app_state
+        trial = state.trials_sel
+        truth = state.label_intervals
+        comparable = state.pred_show_differences and truth is not None and not truth.empty
+        shift = state.to_display(trial, 0.0)
+        for panel in panels:
+            prediction_set = sets.get(panel.prediction_path)
+            if not comparable or prediction_set is None or prediction_set.mappings is not None:
+                panel.set_differences([])
+                continue
+            store = prediction_set.store
+            spans = difference_spans(
+                self._subject_intervals(self._trial_predictions(prediction_set.labels_df), panel),
+                self._subject_intervals(truth, panel),
+                tolerance_s=run_tolerance_s(store.folder) if store is not None else None,
+            )
+            panel.set_differences([(start + shift, end + shift) for start, end in spans])
+
+    def _trial_predictions(self, df: pd.DataFrame) -> pd.DataFrame:
+        """The current trial's prediction rows, on the trial clock."""
+        if "trial" in df.columns:
+            df = df[df["trial"] == self.app_state.trials_sel]
+        return df
 
     def _display_predictions(self, df: pd.DataFrame) -> pd.DataFrame:
         """The current trial's prediction rows, on the display clock."""
         trial = self.app_state.trials_sel
-        if "trial" in df.columns:
-            df = df[df["trial"] == trial]
+        df = self._trial_predictions(df)
         if self.app_state.display_basis == "session":
             shift = self.app_state.to_display(trial, 0.0)
             if shift:
@@ -3476,7 +3487,7 @@ class DataWidget(QWidget):
         if self._space_highlight_key is None:
             return
         self._space_highlight_key = None
-        for sp in self.space_plots:
+        for sp in (*self.space_plots, *self.skeleton_plots):
             if sp.isVisible():
                 sp.clear_time_highlight()
 
@@ -3503,7 +3514,7 @@ class DataWidget(QWidget):
         color = (255, 102, 0)
         mappings = getattr(self.labels_widget, "_mappings", {})
         color = mappings.get(key[2], {}).get("color", color)
-        for sp in self.space_plots:
+        for sp in (*self.space_plots, *self.skeleton_plots):
             if sp.isVisible():
                 sp.highlight_time_segment(key[0], key[1], color)
 
@@ -3764,10 +3775,8 @@ class DataWidget(QWidget):
     def _space_store(self):
         store = getattr(self.app_state, "data_loader", None)
         if store is None and self.app_state.ds is not None:
-            from ethograph.io.catalog import XarrayLoader, catalog_from_xarray
-
             cat = catalog_from_xarray(self.app_state.ds, self.app_state.dt)
-            store = XarrayLoader(self.app_state.ds, cat)
+            store = SessionLoader.for_dataset(self.app_state.ds, cat)
         return store
 
     def add_space_plot(
@@ -3800,8 +3809,7 @@ class DataWidget(QWidget):
             self._space_signals_connected = True
             self.plot_container.time_marker_updated.connect(self._on_xrange_for_space_plot)
             self.app_state.space_sync_views_changed.connect(self._on_space_sync_views_toggled)
-            if self.labels_widget:
-                self.labels_widget.highlight_spaceplot.connect(self._highlight_positions_in_space_plot)
+        self._connect_label_highlight()
 
         # Each instance's X/Y/Z + 3D controls live in the sidebar's Space
         # context; only the active instance's controls are shown.
@@ -4023,6 +4031,7 @@ class DataWidget(QWidget):
             self._skeleton_signals_connected = True
             self.plot_container.time_marker_updated.connect(self._on_time_for_skeleton_plots)
             self.app_state.space_sync_views_changed.connect(self._align_skeleton_views)
+        self._connect_label_highlight()
 
         ps = getattr(self, "plot_settings_widget", None)
         if ps is not None and getattr(ps, "skeletonplot_panel", None) is not None:
@@ -4092,9 +4101,14 @@ class DataWidget(QWidget):
                 kp.dock_widget.setObjectName(f"SkeletonPlotDock_{i}")
 
     def _on_time_for_skeleton_plots(self, time_s: float):
+        shown = False
         for kp in self.skeleton_plots:
             if kp.isVisible():
                 kp.set_time(time_s)
+                shown = True
+        if shown:
+            # The label the marker is in colours its stretch of the trajectories, as on a space plot.
+            self._highlight_label_at_time(time_s)
 
     def refresh_skeleton_plots(self) -> None:
         """Re-read the data (trial change): the loader's dataset moved on."""
@@ -4149,8 +4163,18 @@ class DataWidget(QWidget):
             sp.refresh()
             sp.show()
 
+    def _connect_label_highlight(self) -> None:
+        """The label under the marker colours its stretch of every space and skeleton trajectory."""
+        if self.labels_widget and not self._label_highlight_connected:
+            self._label_highlight_connected = True
+            self.labels_widget.highlight_spaceplot.connect(self._highlight_positions_in_space_plot)
+
     def _highlight_positions_in_space_plot(self, start_time: float, end_time: float):
-        visible = [sp for sp in self.space_plots if sp.dock_widget is not None and sp.dock_widget.isVisible()]
+        visible = [
+            sp
+            for sp in (*self.space_plots, *self.skeleton_plots)
+            if sp.dock_widget is not None and sp.dock_widget.isVisible()
+        ]
         if not visible:
             return
 

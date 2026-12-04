@@ -1150,6 +1150,12 @@ class LabelsWidget(QWidget):
         self._set_current_prediction_set(remaining[-1].path if remaining else None)
         self._redraw_prediction_panels()
 
+    def set_prediction_differences_shown(self, shown: bool) -> None:
+        """The Predictions panel's "Mark differences" checkbox: remembered globally, redrawn at once."""
+        self.app_state.pred_show_differences = shown
+        if self.data_widget and self.app_state.ready:
+            self.data_widget.update_label_plot()
+
     def _redraw_prediction_panels(self) -> None:
         if self.data_widget:
             self.data_widget.update_main_plot(preserve_x_range=True)
@@ -1768,7 +1774,7 @@ class LabelsWidget(QWidget):
 
         An audio panel draws the trial's audio changepoints. A feature panel
         draws the masks targeting **its** feature at **its** keypoint /
-        individual selections — the same reading ``XarrayLoader.select``
+        individual selections — the same reading ``SessionLoader.select``
         renders, so drawn and snapped are one set. A panel that draws no
         changepoints (ephys, raster, heatmap, or a click with no panel) takes
         the active feature panel's, as the changepoint jump keys do.

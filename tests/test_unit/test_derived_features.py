@@ -5,7 +5,7 @@ import pytest
 import xarray as xr
 
 import ethograph as eto
-from ethograph.io.catalog import XarrayLoader, catalog_from_xarray
+from ethograph.io.catalog import SessionLoader, catalog_from_xarray
 from ethograph.io.derived import (
     DERIVED_COLUMN_DIM,
     DerivedLoader,
@@ -31,7 +31,7 @@ def loader():
         attrs={"trial": 1},
     )
     dt = eto.from_datasets([ds])
-    return DerivedLoader(XarrayLoader(ds, catalog_from_xarray(ds, dt)))
+    return DerivedLoader(SessionLoader.for_dataset(ds, catalog_from_xarray(ds, dt)))
 
 
 def _bind(loader, feature, selections=None, t0=None, t1=None):
@@ -213,7 +213,7 @@ def test_wrapper_forwards_everything_else(loader):
     assert loader.backend == loader.base.backend
     assert loader.feature_dims("angle") == loader.base.feature_dims("angle")
     assert loader.select("angle", {}, t0=0.0, t1=1.0) is not None
-    assert hasattr(loader, "update_ds")
+    assert loader.trials is loader.base.trials
 
 
 def test_non_plottable_assignment_is_rejected(loader):

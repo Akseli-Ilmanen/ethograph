@@ -4,3 +4,5 @@
 landmarks:
   stickTip: [0.0, 0.0, 0.0]
   stickStripeProx: [31.0, 0.0, 0.0]
+# Mesh mm -> data cm. Also what a stick drawn in the data's frame (frame_rotation / frame_origin) is sized by.
+scale: 0.1

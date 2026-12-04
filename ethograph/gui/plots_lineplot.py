@@ -10,7 +10,7 @@ import pyqtgraph as pg
 from qtpy.QtCore import Qt
 
 import ethograph as eto
-from ethograph.io.catalog import PlotData
+from ethograph.io.catalog import PlotData, SessionLoader
 
 logger = logging.getLogger(__name__)
 
@@ -485,10 +485,8 @@ def plot_singledim(
 
 
 def select_feature(ds, variable, ds_kwargs, color_variable=None) -> PlotData | None:
-    """Extract plot-ready data from an xarray Dataset via XarrayLoader."""
-    from ethograph.io.catalog import XarrayLoader
-
-    return XarrayLoader(ds).select(variable, ds_kwargs, color_variable=color_variable)
+    """Extract plot-ready data from an xarray Dataset via SessionLoader."""
+    return SessionLoader.for_dataset(ds).select(variable, ds_kwargs, color_variable=color_variable)
 
 
 def drop_legend(plot_item) -> None:

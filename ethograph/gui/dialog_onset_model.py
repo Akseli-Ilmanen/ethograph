@@ -68,7 +68,6 @@ from qtpy.QtWidgets import (
 from ethograph.gui.dialog_label_gridview import ConfidenceEdit, confidence_display
 from ethograph.gui.file_dialogs import browse_open_file
 from ethograph.gui.notify import notify
-from ethograph.io.catalog import PynappleLoader, XarrayLoader
 from ethograph.labels import onset_curves
 from ethograph.labels import onset_model as om
 from ethograph.labels.confidence import DESCRIPTIONS
@@ -112,25 +111,16 @@ def iter_trial_windows(
 
     ``loader.select(feature, sel, t0, t1)`` returns times on the loader's own
     clock; subtracting *shift* makes them trial-relative — the clock labels
-    are stored in. Loaders are throwaway (no display-offset provider), so the
-    GUI's navigation state is untouched.
+    are stored in. Each loader is the session's read on that trial's clock,
+    apart from the GUI's own, so its navigation state is untouched. A trial
+    with no place on the session clock is left out.
     """
     base = base_loader(app_state)
-    if base is None:
+    if base is None or base.trials is None:
         return
-    if base.backend == "xarray":
-        dt = app_state.dt
-        for tid in app_state.trials if trials is None else trials:
-            yield tid, XarrayLoader(dt.trial(tid)), None, None, 0.0
-    else:
-        sc = getattr(app_state, "source_collection", None)
-        fresh = PynappleLoader(base.data, base.catalog)
-        for tid in app_state.trials if trials is None else trials:
-            idx = sc.trial_index(tid) if sc is not None else None
-            if idx is None:
-                continue
-            trial_range = sc.trial_range(idx)
-            yield tid, fresh, trial_range.start_s, trial_range.end_s, trial_range.start_s
+    for tid in app_state.trials if trials is None else trials:
+        if base.trials.index(tid) is not None:
+            yield tid, base.at_trial(tid), None, None, 0.0
 
 
 def _point_rows(df: pd.DataFrame, label_id: int) -> pd.DataFrame:

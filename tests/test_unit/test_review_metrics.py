@@ -273,3 +273,24 @@ def test_prediction_run_dirs_need_a_predictions_file(session):
     assert oc.prediction_run_dirs(session) == [with_labels]
     assert oc.predictions_file(curves_only) is None
     assert yaml.safe_load((with_labels / oc.INFERENCE_FILE).read_text()) == {}
+
+
+# ---------------------------------------------------------------------------
+# Where they differ
+# ---------------------------------------------------------------------------
+
+
+def test_difference_spans_cover_exactly_where_the_classes_differ():
+    final = _rows([(1, 1, 0.0, 1.0), (1, 2, 2.0, 3.0), (1, 1, 5.0, 6.0)])
+    # A late offset, another class over the same stretch, a missing label, an extra one.
+    pred = _rows([(1, 1, 0.0, 1.5), (1, 1, 2.0, 3.0), (1, 2, 8.0, 9.0)])
+    spans = rm.difference_spans(pred, final, tolerance_s=None)
+    assert spans == [(1.0, 1.5), (2.0, 3.0), (5.0, 6.0), (8.0, 9.0)]
+    assert rm.difference_spans(final, final, tolerance_s=None) == []
+
+
+def test_difference_spans_judge_points_only_at_a_tolerance():
+    final = _rows([(1, 1, 1.0, None), (1, 1, 4.0, None)])
+    pred = _rows([(1, 1, 1.02, None), (1, 1, 6.0, None)])
+    assert rm.difference_spans(pred, final, tolerance_s=None) == []
+    assert rm.difference_spans(pred, final, tolerance_s=0.05) == [(4.0, 4.0), (6.0, 6.0)]

@@ -14,7 +14,7 @@ import xarray as xr  # noqa: E402
 
 import ethograph as eto  # noqa: E402
 from ethograph.gui.plots_lineplot import LinePlot  # noqa: E402
-from ethograph.io.catalog import XarrayLoader, catalog_from_xarray  # noqa: E402
+from ethograph.io.catalog import SessionLoader, catalog_from_xarray  # noqa: E402
 from ethograph.io.time_model import TimeRange  # noqa: E402
 
 
@@ -30,7 +30,7 @@ def plot(qtbot):
 
     class _State:
         ds_ = ds
-        data_loader = XarrayLoader(ds, catalog)
+        data_loader = SessionLoader.for_dataset(ds, catalog)
         window_bounds = TimeRange(0.0, 10.0)
         features_sel = "speed"
         colors_sel = None

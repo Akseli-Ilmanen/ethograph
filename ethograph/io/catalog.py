@@ -1,12 +1,11 @@
-"""Unified combo catalog and loader for xarray, pynapple backends.
+"""The catalog (what a session offers) and the loader (how it is read).
 
-Replaces the old type_vars_dict pattern with:
-- DataCatalog: what dimensions/features are available (builds combo boxes)
-- DataLoader: how to load data (select by feature + combo dims + time window → PlotData)
+- ``DataCatalog``: the features, dims and streams available — builds the combo boxes.
+- ``SessionLoader``: feature + dim selections + a window of the plot axis → ``PlotData``.
 
-Three backends, same interface. Differs in how combo dims are discovered,
-how selection works (sel_valid principle: overspecified combos are OK), and
-how time slicing works.
+One loader for every backend: the file readers end at a store
+(``ethograph.io.query``) that answers in pynapple objects on the session clock,
+and the loader is the one place the plot axis's clock is applied.
 """
 
 from __future__ import annotations
@@ -18,6 +17,15 @@ from typing import TYPE_CHECKING, Any, Callable, Protocol, runtime_checkable
 import numpy as np
 
 from ethograph.io import schema
+from ethograph.io.query import (
+    KEYPOINT_DIM,
+    POSE_FEATURE,
+    DatasetStore,
+    PynappleStore,
+    SessionTrials,
+    TrialTreeStore,
+    window,
+)
 
 if TYPE_CHECKING:
     import xarray as xr
@@ -38,12 +46,6 @@ INDIVIDUAL_DIMS = ("individual", "individuals")
 #: singular and the older plural, read as they are (see ``INDIVIDUAL_DIMS``).
 KEYPOINT_DIMS = ("keypoint", "keypoints")
 
-#: movement's name for the x/y/z axis. Pynapple columns spelling exactly that
-#: get the same dim name, so a space plot, a panel combo and a saved selection
-#: mean the same thing whichever backend the session came from.
-SPACE_DIM = "space"
-_SPACE_COLUMNS = frozenset({"x", "y", "z"})
-
 
 # ---------------------------------------------------------------------------
 # PlotData — universal rendering output: (T,) or (T, D)
@@ -61,38 +63,6 @@ class PlotData:
     ylabel: str = ""
     color_data: np.ndarray | None = None
     changepoints: dict[str, np.ndarray] | None = None
-
-
-# ---------------------------------------------------------------------------
-# ColumnAxis — a pynapple feature's non-time axis
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True, slots=True)
-class ColumnAxis:
-    """The dim a pynapple feature's columns are selected by, plus its labels.
-
-    The pynapple counterpart of an xarray dim and its coord: ``dim`` is the
-    combo/selection key, ``labels`` are the raw column labels in data order.
-    """
-
-    dim: str
-    labels: tuple[Any, ...]
-
-    def match(self, value: Any) -> Any | None:
-        """The raw column label *value* names, or ``None`` if it names none.
-
-        ``feature_dims()`` stringifies labels for the combo UI, so a numeric
-        column comes back as ``"0"``/``"43"`` — the same coercion
-        :func:`_selections_for_var` does on the xarray side, in the one
-        direction pynapple needs it.
-        """
-        wanted = str(value)
-        return next((c for c in self.labels if str(c) == wanted), None)
-
-    def index(self, label: Any) -> int:
-        """Positional index of *label* — how every backend slices a column."""
-        return list(self.labels).index(label)
 
 
 # ---------------------------------------------------------------------------
@@ -297,500 +267,202 @@ class _CatalogMixin:
 
 
 # ---------------------------------------------------------------------------
-# XarrayLoader
+# SessionLoader — the one loader, over either store
 # ---------------------------------------------------------------------------
 
 
-def _selections_for_var(selections: dict[str, str], var: xr.DataArray) -> dict:
-    """Adapt combo-named *selections* to the dims of *var*.
+@dataclass(frozen=True, slots=True)
+class DisplayClock:
+    """What the plot axis currently speaks, as the loader needs to know it.
 
-    A selection key **is** a dim name or it is ignored — combos are named after
-    their dim, so there is nothing to translate. Resist adding a plural→singular
-    fallback here: ``PanelStateMixin._sanitize_selections`` decides which dims
-    are still free on exactly these terms, and any rule applied on one side but
-    not the other leaves a dim free that the other thinks is pinned, which is
-    how ``sel_valid`` ends up with more than ``(time,)``/``(time, dim)``. A
-    stale plural key from an older settings file is simply inert.
-
-    The one real adjustment: ``feature_dims()`` stringifies coord labels for the
-    combo UI, so a numeric coordinate (``component=0``, ``unit=43``) arrives as
-    ``"0"``/``"43"``. Coerce back to the coordinate's dtype so ``.sel()`` matches.
-    """
-    out = dict(selections)
-    for dim, val in list(out.items()):
-        if isinstance(val, str) and dim in var.coords and var.coords[dim].dtype.kind in "iuf":
-            try:
-                out[dim] = var.coords[dim].dtype.type(val)
-            except (ValueError, TypeError):
-                pass
-    return out
-
-
-def _selectable(var: xr.DataArray, selections: dict) -> bool:
-    """Whether every labelled selection names a value *var* actually has.
-
-    An individual the project declares but the dataset's ``individual`` dim never
-    had (``extra_individuals``) is labellable but has no data:
-    this feature draws nothing for it, which is the honest answer and the one
-    ``select()`` already gives for a feature it does not hold.
-    """
-    for dim, value in selections.items():
-        coord = var.coords.get(dim)
-        if coord is not None and value not in set(coord.values.tolist()):
-            return False
-    return True
-
-
-class XarrayLoader(_CatalogMixin):
-    """Feature access from an ``xr.Dataset``.  Uses ``sel_valid`` for selection.
-
-    The dataset's time coord is trial-local (0-based). Like
-    :class:`PynappleLoader`, a display-offset provider bridges to the plot
-    axis: it returns the shift from display time to the loader's native
-    clock, so in session basis (axis session-absolute) the provider returns
-    ``-trial_start`` and the current trial renders at its true session
-    position — previously session scope silently selected nothing for any
-    trial not starting near 0.
+    ``offset`` is added to an axis time to reach session time. ``trial`` is the
+    one trial the axis shows (trial / label / sequence windows), or ``None``
+    when it spans the session.
     """
 
-    def __init__(self, ds: xr.Dataset, catalog: DataCatalog | None = None) -> None:
-        self._ds = ds
-        if catalog is None:
-            catalog = _auto_catalog_xarray(ds)
-        self._catalog = catalog
-        self._display_offset_provider: Callable[[], float] | None = None
-
-    def set_display_offset_provider(self, provider: Callable[[], float] | None) -> None:
-        """Install the callable mapping display time to native (trial-local) time."""
-        self._display_offset_provider = provider
-
-    def display_offset(self) -> float:
-        """Current display→native offset in seconds (0.0 without a provider)."""
-        if self._display_offset_provider is None:
-            return 0.0
-        return float(self._display_offset_provider())
-
-    @property
-    def backend(self) -> str:
-        return "xarray"
-
-    def update_ds(self, ds: xr.Dataset) -> None:
-        """Swap the backing dataset (called on trial change)."""
-        self._ds = ds
-
-    def feature_dims(self, feature: str) -> dict[str, list[str]]:
-        if self._ds is None or feature not in self._ds.data_vars:
-            return {}
-        var = self._ds[feature]
-        result: dict[str, list[str]] = {}
-        for d in var.dims:
-            if "time" in d.lower():
-                continue
-            if d in var.coords:
-                result[d] = [str(v) for v in var.coords[d].values]
-            else:
-                result[d] = [str(i) for i in range(self._ds.sizes[d])]
-        return result
-
-    def select(
-        self,
-        feature: str,
-        selections: dict[str, str],
-        t0: float | None = None,
-        t1: float | None = None,
-        color_variable: str | None = None,
-    ) -> PlotData | None:
-        import ethograph as eto
-
-        ds = self._ds
-        if ds is None or feature not in ds.data_vars:
-            return None
-
-        var = ds[feature]
-        time_coord = eto.get_time_coord(var)
-        if time_coord is None:
-            return None
-
-        # Shift the display-time query into the trial-local coord; the
-        # returned PlotData is shifted back so it lands on the axis drawn.
-        offset = self.display_offset()
-        if t0 is not None and t1 is not None:
-            ds = ds.sel({time_coord.name: slice(t0 + offset, t1 + offset)})
-            var = ds[feature]
-
-        time = eto.get_time_coord(var).values
-        _sel = _selections_for_var(selections, var)
-        if not _selectable(var, _sel):
-            return None
-        data, filt_kwargs = eto.sel_valid(var, _sel)
-        var_sel = var.sel(**filt_kwargs)
-
-        dim_labels = None
-        if data.ndim == 2:
-            non_time_dim = next((d for d in var_sel.dims if "time" not in d.lower()), None)
-            if non_time_dim and non_time_dim in var_sel.coords:
-                dim_labels = [str(c) for c in var_sel.coords[non_time_dim].values]
-            else:
-                dim_labels = [str(i) for i in range(data.shape[1])]
-
-        color_data = None
-        if data.ndim == 1 and color_variable and color_variable in ds.data_vars:
-            color_var = ds[color_variable]
-            color_kwargs = {k: v for k, v in _selections_for_var(selections, color_var).items() if k != "RGB"}
-            # The panel's selections are sanitized against its FEATURE's dims
-            # only, so a dim the colour var alone carries reaches here unjudged:
-            # free (blowing sel_valid's (time,)/(time, D) shape assertion) or
-            # pinned to a value from another dataset (a KeyError out of .sel).
-            # Both are settled the way _sanitize_selections settles extra feature
-            # dims — pin to the first value. A value the colour var does not have
-            # is stale whatever the dim's size: a session with a single individual
-            # is exactly where another dataset's name lands.
-            for d in color_var.dims:
-                if "time" in str(d).lower() or d == "RGB":
-                    continue
-                if d in color_var.coords:
-                    coord_vals = color_var.coords[d].values
-                    stale = d in color_kwargs and color_kwargs[d] not in coord_vals
-                    if stale or (d not in color_kwargs and color_var.sizes[d] > 1):
-                        color_kwargs[d] = coord_vals[0]
-                elif d not in color_kwargs and color_var.sizes[d] > 1:
-                    color_kwargs[d] = 0
-            color_data, _ = eto.sel_valid(color_var, color_kwargs)
-
-        changepoints = None
-        if data.ndim == 1:
-            # The same reading a click snaps to (get_cp_times): the masks
-            # targeting this feature, at this panel's selections.
-            from ethograph.features.changepoints import changepoint_fired
-
-            cp_dict: dict[str, np.ndarray] = {
-                cp_name: changepoint_fired(ds[cp_name], selections)
-                for cp_name in schema.changepoint_vars(ds)
-                if ds[cp_name].attrs.get("target_feature") == feature
-            }
-            if cp_dict:
-                changepoints = cp_dict
-
-        ylabel = var.attrs.get("ylabel", feature)
-        title = feature
-
-        return _shift_plot_time(
-            PlotData(
-                time=time,
-                data=data,
-                dim_labels=dim_labels,
-                title=title,
-                ylabel=ylabel,
-                color_data=color_data,
-                changepoints=changepoints,
-            ),
-            offset,
-        )
-
-    def time_range(self, feature: str | None = None) -> tuple[float, float]:
-        import ethograph as eto
-
-        if self._ds is None:
-            return (0.0, 0.0)
-        if feature and feature in self._ds.data_vars:
-            tc = eto.get_time_coord(self._ds[feature])
-        else:
-            tc = None
-            for var in self._ds.data_vars.values():
-                tc = eto.get_time_coord(var)
-                if tc is not None:
-                    break
-        if tc is None:
-            return (0.0, 0.0)
-        vals = tc.values
-        return (float(vals[0]), float(vals[-1]))
-
-    def get_cp_times(
-        self,
-        feature: str | None = None,
-        selections: dict[str, Any] | None = None,
-        t0: float | None = None,
-        t1: float | None = None,
-    ) -> np.ndarray:
-        """Changepoint times of *feature*'s masks at *selections*, in display coordinates.
-
-        Exactly the marks :meth:`select` draws for that feature at those
-        selections — both read :func:`~ethograph.features.changepoints.changepoint_fired`.
-        ``t0``/``t1`` (display clock) restrict the answer to a window.
-        """
-        from ethograph.features.changepoints import dataset_changepoint_times
-
-        if self._ds is None:
-            return np.array([], dtype=np.float64)
-        offset = self.display_offset()
-        cp_times = dataset_changepoint_times(self._ds, feature, selections) - offset
-        if t0 is not None and t1 is not None:
-            cp_times = cp_times[(cp_times >= t0) & (cp_times <= t1)]
-        return cp_times
+    offset: float = 0.0
+    trial: int | str | None = None
 
 
-# ---------------------------------------------------------------------------
-# PynappleLoader
-# ---------------------------------------------------------------------------
+SESSION_CLOCK = DisplayClock()
 
 
-class PynappleLoader(_CatalogMixin):
-    """Feature access backed by raw pynapple objects, rendered in display time.
+def _fired_at(time: np.ndarray, events: np.ndarray) -> np.ndarray:
+    """Which samples of *time* an event of *events* falls on (the nearest one)."""
+    fired = np.zeros(len(time), dtype=bool)
+    if len(events) and len(time):
+        right = np.clip(np.searchsorted(time, events), 0, len(time) - 1)
+        left = np.clip(right - 1, 0, len(time) - 1)
+        fired[np.where(np.abs(time[left] - events) < np.abs(time[right] - events), left, right)] = True
+    return fired
 
-    Pynapple objects live in absolute session time, but callers pass ``t0, t1``
-    in the plot's x-axis coordinates — which are trial-local whenever the GUI's
-    window is trial-based (trial / label / sequence scope) and absolute only in
-    session scope.  The bridge is ``display_offset``: queries are shifted into
-    absolute time before ``restrict()`` and returned times are shifted back, so
-    the PlotData always lands on the axis the caller drew.  The offset is
-    *pulled* per call from a provider installed by the GUI (the loader itself
-    stays free of trial state); with no provider it is 0.0 and the loader
-    behaves as pure absolute-time access.
+
+def _columns(obj: Any, dims: list[str]) -> tuple[np.ndarray, list[str] | None]:
+    """A selected pynapple object as ``(T,)`` / ``(T, D)`` values plus one label per column.
+
+    Columns are named after the dims that still tell them apart; a single
+    column is a plain ``(T,)`` series.
+    """
+    values = np.asarray(obj.values)
+    if values.ndim == 1:
+        return values, None
+    if values.shape[1] == 1:
+        return values[:, 0], None
+    keys = [k for k in obj.metadata_columns if k in dims]
+    labels = {k: [str(v) for v in np.asarray(obj.get_info(k))] for k in keys}
+    varying = [k for k in keys if len(set(labels[k])) > 1]
+    if not varying:
+        return values, [str(c) for c in obj.columns]
+    return values, ["_".join(parts) for parts in zip(*(labels[k] for k in varying), strict=True)]
+
+
+class SessionLoader(_CatalogMixin):
+    """Feature access for the GUI and the pipelines, over a session's store.
+
+    The store answers in pynapple objects on the session clock, whatever file
+    backs it. Callers pass ``t0, t1`` on the plot axis, which is trial-local
+    whenever the window is trial-based (trial / label / sequence) and
+    session-absolute only in session scope. **The shift between the two happens
+    here and nowhere else**: the query is moved onto the session clock before
+    the store is asked, and the answer's times are moved back. The clock is
+    *pulled* per call from a provider the GUI installs, so trial and scope
+    changes need no re-sync; with no provider the loader speaks the session
+    clock.
     """
 
     def __init__(
         self,
-        data: dict,
-        catalog: DataCatalog | None = None,
+        store: TrialTreeStore | PynappleStore,
+        catalog: DataCatalog,
+        clock: Callable[[], DisplayClock] | None = None,
     ) -> None:
-        import pynapple as nap
+        self._store = store
+        self._catalog = catalog
+        self._clock = clock
 
-        self._data = data
+    @classmethod
+    def for_dataset(cls, ds: xr.Dataset, catalog: DataCatalog | None = None) -> SessionLoader:
+        """A loader over one bare dataset: a single trial starting at zero."""
+        return cls(DatasetStore(ds), catalog if catalog is not None else _auto_catalog_xarray(ds))
+
+    @classmethod
+    def for_pynapple(
+        cls, data: dict, catalog: DataCatalog | None = None, trials: SessionTrials | None = None
+    ) -> SessionLoader:
+        """A loader over a session's pynapple objects."""
         if catalog is None:
             catalog = catalog_from_pynapple(data)
-        self._catalog = catalog
-
-        self._feature_objs: dict = {
-            k: v for k, v in data.items() if isinstance(v, (nap.Tsd, nap.TsdFrame, nap.TsdTensor))
-        }
-        self._axes = _column_axes(self._feature_objs)
-        self._display_offset_provider: Callable[[], float] | None = None
-
-    def set_display_offset_provider(self, provider: Callable[[], float] | None) -> None:
-        """Install the callable that maps display time to absolute time.
-
-        The provider returns the amount to ADD to a caller's ``t0/t1`` to reach
-        absolute session time (a trial's session start when the window is
-        trial-local, 0.0 in session scope).
-        """
-        self._display_offset_provider = provider
-
-    def display_offset(self) -> float:
-        """Current display→absolute offset in seconds (0.0 without a provider)."""
-        if self._display_offset_provider is None:
-            return 0.0
-        return float(self._display_offset_provider())
+        keypoints = catalog.combo_values(KEYPOINT_DIM) if POSE_FEATURE in catalog.features else ()
+        return cls(PynappleStore(data, trials, pose_names=keypoints), catalog)
 
     @property
     def backend(self) -> str:
-        return "pynapple"
+        return self._store.backend
 
     @property
-    def data(self) -> dict:
-        """The raw pynapple objects — lets callers build a second loader over
-        the same session (e.g. an offset-free one for whole-session sweeps)."""
-        return self._data
+    def store(self) -> TrialTreeStore | PynappleStore:
+        return self._store
 
-    def _keypoint_names(self) -> list[str]:
-        """The keypoints backing the synthetic ``pose_estimation`` feature."""
-        kp_spec = self._catalog.combos.get("keypoint") if self._catalog else None
-        return list(kp_spec.values) if kp_spec and kp_spec.values else []
+    @property
+    def trials(self) -> SessionTrials | None:
+        return self._store.trials
 
-    def _column_axis(self, feature: str) -> ColumnAxis | None:
-        """The axis *feature* is selected on — the keypoints' own for pose."""
-        if feature == "pose_estimation":
-            keypoints = self._keypoint_names()
-            return self._axes.get(keypoints[0]) if keypoints else None
-        return self._axes.get(feature)
+    def set_clock(self, provider: Callable[[], DisplayClock] | None) -> None:
+        """Install the callable that says which clock the plot axis speaks."""
+        self._clock = provider
 
-    def _pinned_column(self, feature: str, selections: dict[str, str]) -> Any | None:
-        """The column *selections* pins for *feature*, or ``None`` if free."""
-        return _pinned_column(self._column_axis(feature), selections)
+    def clock(self) -> DisplayClock:
+        return SESSION_CLOCK if self._clock is None else self._clock()
+
+    def trial_clock(self, trial: Any) -> DisplayClock:
+        """The clock of an axis showing *trial* alone, starting at zero."""
+        trials = self._store.trials
+        return DisplayClock(0.0 if trials is None else trials.start(trial), trial)
+
+    def at_trial(self, trial: Any) -> SessionLoader:
+        """This session read on *trial*'s own clock: ``select(feature, sel)`` is that trial, from zero."""
+        clock = self.trial_clock(trial)
+        return SessionLoader(self._store, self._catalog, lambda: clock)
+
+    def with_tree(self, dt: TrialTree, catalog: DataCatalog | None = None) -> SessionLoader:
+        """This session read from another tree: a downsampled copy, or one that gained variables."""
+        return SessionLoader(TrialTreeStore(dt, self.trials), catalog or self._catalog, self._clock)
+
+    def display_offset(self) -> float:
+        """Seconds to add to an axis time to reach session time."""
+        return self.clock().offset
+
+    def invalidate(self) -> None:
+        """The session's data changed under the loader (a feature was added, a trial rewritten)."""
+        self._store.invalidate()
 
     def feature_dims(self, feature: str) -> dict[str, list[str]]:
-        result: dict[str, list[str]] = {}
-        # Columns first — _build_axis_items expands the first dim into axis
-        # items (pose_estimation · x, etc.)
-        axis = self._column_axis(feature)
-        if axis is not None:
-            result[axis.dim] = [str(c) for c in axis.labels]
-        if feature == "pose_estimation":
-            # Keypoints second — picked up by _populate_keypoint_combo
-            keypoints = self._keypoint_names()
-            if not keypoints:
-                return {}
-            result["keypoint"] = keypoints
-        return result
-
-    def _restrict(self, obj: Any, t0: float, t1: float):
-        """Restrict to ``[t0, t1]`` (absolute session times)."""
-        import pynapple as nap
-
-        return obj.restrict(nap.IntervalSet(start=t0, end=t1))
-
-    def _select_all_keypoints(
-        self,
-        selections: dict[str, str],
-        t0: float,
-        t1: float,
-    ) -> PlotData | None:
-        """Stack all keypoints into one (T, N) array, sliced by the pinned column."""
-        keypoints = self._keypoint_names()
-        if not keypoints:
-            return None
-
-        arrays: list[np.ndarray] = []
-        labels: list[str] = []
-        time = None
-
-        for kp_name in keypoints:
-            obj = self._feature_objs.get(kp_name)
-            if obj is None:
-                continue
-            obj = self._restrict(obj, t0, t1)
-            if len(obj) == 0:
-                continue
-            if time is None:
-                time = obj.t
-
-            axis = self._axes.get(kp_name)
-            if axis is None:
-                arrays.append(obj.values)
-                labels.append(kp_name)
-                continue
-
-            column = _pinned_column(axis, selections)
-            values = _flat_values(obj, len(obj))
-            if column is not None:
-                arrays.append(values[:, axis.index(column)])
-                labels.append(kp_name)
-            else:
-                for i, c in enumerate(axis.labels):
-                    arrays.append(values[:, i])
-                    labels.append(f"{kp_name}_{c}")
-
-        if not arrays or time is None:
-            return None
-
-        stacked = np.column_stack(arrays) if len(arrays) > 1 else arrays[0]
-        dim_labels = labels if stacked.ndim == 2 else None
-
-        return PlotData(
-            time=time,
-            data=stacked,
-            dim_labels=dim_labels,
-            title="pose_estimation",
-            ylabel="pose_estimation",
-        )
+        return self._store.dims(feature, self.clock().trial)
 
     def select(
         self,
         feature: str,
         selections: dict[str, str],
-        t0: float,
-        t1: float,
+        t0: float | None = None,
+        t1: float | None = None,
         color_variable: str | None = None,
     ) -> PlotData | None:
-        import pynapple as nap
-
-        # Shift the display-time query into absolute session time; everything
-        # below runs absolute, and the returned PlotData is shifted back so it
-        # lands on the axis the caller drew.
-        offset = self.display_offset()
-        t0 += offset
-        t1 += offset
-
-        actual_key = feature
-        if feature == "pose_estimation":
-            kp = selections.get("keypoint")
-            if kp and kp in self._feature_objs:
-                actual_key = kp
-            else:
-                return _shift_plot_time(self._select_all_keypoints(selections, t0, t1), offset)
-
-        if actual_key not in self._feature_objs:
+        """*feature* at *selections* over ``[t0, t1]`` of the plot axis (the whole axis when ``None``)."""
+        clock = self.clock()
+        ep = None if t0 is None or t1 is None else window(t0 + clock.offset, t1 + clock.offset)
+        obj = self._store.get(feature, selections, ep, clock.trial)
+        if obj is None or len(obj) == 0:
             return None
+        time = np.asarray(obj.t, dtype=np.float64)
+        data, dim_labels = _columns(obj, list(self._store.dims(feature, clock.trial)))
 
-        obj = self._feature_objs[actual_key]
-        obj = self._restrict(obj, t0, t1)
-
-        if len(obj) == 0:
-            return None
-
-        time = obj.t
-
-        # --- extract numpy by the feature's own column dim, exactly as
-        # `sel_valid` selects by dim on the xarray side ---
-        axis = self._axes.get(actual_key)
-        if axis is None:
-            data = obj.values
-            dim_labels = None
-        else:
-            column = _pinned_column(axis, selections)
-            values = _flat_values(obj, len(time))
-            if column is not None:
-                data = values[:, axis.index(column)]
-                dim_labels = None
-            else:
-                data = values
-                dim_labels = [str(c) for c in axis.labels]
-
-        # Color data
         color_data = None
-        if data.ndim == 1 and color_variable and color_variable in self._feature_objs:
-            color_obj = self._feature_objs[color_variable]
-            color_obj = self._restrict(color_obj, t0, t1)
-            if isinstance(color_obj, nap.TsdFrame) and len(color_obj) > 0:
-                color_data = color_obj.values
-
-        # Changepoints (1-D features only)
         changepoints = None
         if data.ndim == 1:
-            cp_dict: dict[str, np.ndarray] = {}
-            for key, raw_obj in self._data.items():
-                if not isinstance(raw_obj, nap.TsGroup):
-                    continue
-                if not (hasattr(raw_obj, "metadata") and raw_obj.metadata is not None):
-                    continue
-                meta = raw_obj.metadata
-                cp_units = schema.changepoint_units(meta)
-                if not cp_units:
-                    continue
-                target = meta["target_feature"].iloc[0] if "target_feature" in meta.columns else None
-                if target != feature:
-                    continue
-                for uid in cp_units:
-                    ts_obj = raw_obj[uid]
-                    ts_obj = self._restrict(ts_obj, t0, t1)
-                    if len(ts_obj) == 0:
-                        continue
-                    if isinstance(ts_obj, nap.Tsd):
-                        mask = ts_obj.values.astype(bool)
-                        cp_times = ts_obj.t[mask]
-                    else:
-                        cp_times = ts_obj.t
-                    if len(cp_times) == 0:
-                        continue
-                    binary = np.zeros(len(time), dtype=np.int8)
-                    idxs = np.searchsorted(time, cp_times)
-                    idxs = np.clip(idxs, 0, len(time) - 1)
-                    binary[idxs] = 1
-                    cp_dict[key] = binary
-            if cp_dict:
-                changepoints = cp_dict
+            if color_variable:
+                color_data = self._color(color_variable, selections, ep, clock.trial)
+            # The same reading a click snaps to (get_cp_times): the changepoints
+            # targeting this feature, at this panel's selections.
+            fired = self._store.changepoint_times(feature, selections, ep, clock.trial)
+            changepoints = {name: _fired_at(time, events) for name, events in fired.items()} or None
 
-        return _shift_plot_time(
-            PlotData(
-                time=time,
-                data=data,
-                dim_labels=dim_labels,
-                title=feature,
-                ylabel=feature,
-                color_data=color_data,
-                changepoints=changepoints,
-            ),
-            offset,
+        return PlotData(
+            time=time - clock.offset,
+            data=data,
+            dim_labels=dim_labels,
+            title=feature,
+            ylabel=self._store.ylabel(feature, clock.trial),
+            color_data=color_data,
+            changepoints=changepoints,
         )
+
+    def _color(self, variable: str, selections: dict[str, str], ep: Any, trial: Any) -> np.ndarray | None:
+        """The colour of each sample: *variable* reduced to its colour channels.
+
+        The panel's selections are sanitized against its FEATURE's dims only, so
+        a dim the colour variable alone carries arrives unjudged: free, or
+        pinned to a value from another dataset. Both are settled the way
+        ``_sanitize_selections`` settles extra feature dims — pin to the first
+        value. The channels themselves stay free: the dim named ``RGB``, else
+        the one 3- or 4-wide dim the panel does not select on.
+        """
+        dims = self._store.dims(variable, trial)
+        channels = [d for d in dims if d.upper() in _HIDDEN_DIMS] or [
+            d for d, values in dims.items() if d not in selections and len(values) in (3, 4)
+        ][:1]
+        pins: dict[str, str] = {}
+        for dim, values in dims.items():
+            if dim in channels or not values:
+                continue
+            wanted = selections.get(dim)
+            if wanted is not None and str(wanted) in values:
+                pins[dim] = wanted
+            elif wanted is not None or len(values) > 1:
+                pins[dim] = values[0]
+        obj = self._store.get(variable, pins, ep, trial)
+        if obj is None or len(obj) == 0:
+            return None
+        return _columns(obj, list(dims))[0]
 
     def get_cp_times(
         self,
@@ -799,138 +471,17 @@ class PynappleLoader(_CatalogMixin):
         t0: float | None = None,
         t1: float | None = None,
     ) -> np.ndarray:
-        """Changepoint event times of *feature*'s ``TsGroup``s, in display coordinates.
+        """Changepoint times of *feature* at *selections*, on the plot axis.
 
-        *selections* is accepted for parity with :class:`XarrayLoader` — a
-        ``TsGroup`` has no keypoint/individual dims to pin. ``t0``/``t1``
-        (display clock) restrict the answer to a window; without them the
-        whole session is returned.
+        Exactly the marks :meth:`select` draws for that feature at those
+        selections. ``t0``/``t1`` (plot axis) restrict the answer to a window.
         """
-        import pynapple as nap
-
-        offset = self.display_offset()
-        windowed = t0 is not None and t1 is not None
-        if windowed:
-            t0 += offset
-            t1 += offset
-
-        all_times: list[np.ndarray] = []
-        for key, obj in self._data.items():
-            if not isinstance(obj, nap.TsGroup):
-                continue
-            if not (hasattr(obj, "metadata") and obj.metadata is not None):
-                continue
-            meta = obj.metadata
-            cp_units = schema.changepoint_units(meta)
-            if not cp_units:
-                continue
-            if feature and "target_feature" in meta.columns:
-                if meta["target_feature"].iloc[0] != feature:
-                    continue
-            for uid in cp_units:
-                ts_obj = obj[uid]
-                if windowed:
-                    ts_obj = self._restrict(ts_obj, t0, t1)
-                if len(ts_obj) == 0:
-                    continue
-                if isinstance(ts_obj, nap.Tsd):
-                    mask = ts_obj.values.astype(bool)
-                    all_times.append(ts_obj.t[mask])
-                else:
-                    all_times.append(ts_obj.t)
-        if not all_times:
+        clock = self.clock()
+        ep = None if t0 is None or t1 is None else window(t0 + clock.offset, t1 + clock.offset)
+        fired = self._store.changepoint_times(feature, selections or {}, ep, clock.trial)
+        if not fired:
             return np.array([], dtype=np.float64)
-        return np.unique(np.concatenate(all_times)).astype(np.float64) - offset
-
-
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
-
-
-def _shift_plot_time(plot_data: PlotData | None, offset: float) -> PlotData | None:
-    """Rebase a PlotData's time axis from absolute back to display coordinates."""
-    if plot_data is not None and offset:
-        plot_data.time = np.asarray(plot_data.time, dtype=np.float64) - offset
-    return plot_data
-
-
-def _flat_values(obj: Any, n_time: int) -> np.ndarray:
-    """A pynapple object's values as ``(T, D)`` — tensors flattened past time."""
-    values = np.asarray(obj.values)
-    if values.ndim == 1:
-        return values.reshape(n_time, 1)
-    if values.ndim > 2:
-        return values.reshape(n_time, -1)
-    return values
-
-
-def _pinned_column(axis: ColumnAxis | None, selections: dict[str, Any]) -> Any | None:
-    """The column *selections* pins on *axis*, or ``None`` if it is left free.
-
-    A selection key **is** the axis's dim or it is inert — the rule
-    :func:`_selections_for_var` and ``PanelStateMixin._sanitize_selections``
-    already follow. Scanning every selection's *value* for one that happens to
-    name a column (what this used to do) breaks it in both directions: a dim
-    left on "All" stays pinned by an unrelated key's value, and a key for a
-    dim the feature does not have silently selects.
-    """
-    if axis is None or axis.dim not in selections:
-        return None
-    return axis.match(selections[axis.dim])
-
-
-def _column_axes(feature_objs: dict) -> dict[str, ColumnAxis]:
-    """Map each multi-column pynapple feature to the axis it is selected on.
-
-    This is the **single authority** for that dim's name: the catalog builds
-    its combo from it, ``feature_dims()`` reports it, and ``select()`` reads
-    the selection stored under it. Three separate namings (a ``_dim_map`` for
-    ``select``, a hardcoded ``"space"`` for pose in ``feature_dims``, and the
-    catalog's own rule) is how a panel ended up with a combo the loader never
-    consulted — clicking "All" on it changed nothing.
-
-    Naming follows xarray so a panel behaves the same on either backend:
-    ``x``/``y``/``z`` columns are movement's ``space`` dim; other objects
-    sharing a column tuple share one dim; a lone object gets
-    ``{name}_columns``.
-    """
-    import pynapple as nap
-
-    groups: dict[tuple, list[str]] = {}
-    labels: dict[tuple, tuple] = {}
-    for name, obj in feature_objs.items():
-        if isinstance(obj, nap.TsdFrame):
-            cols = tuple(obj.columns)
-        elif isinstance(obj, nap.TsdTensor):
-            # Rendering flattens everything past the time axis, so the axis the
-            # user picks from is that flattened one.
-            cols = tuple(str(i) for i in range(int(np.prod(obj.shape[1:]))))
-        else:
-            continue
-        groups.setdefault(cols, []).append(name)
-        labels[cols] = cols
-
-    axes: dict[str, ColumnAxis] = {}
-    used: set[str] = set()
-
-    for cols, names in groups.items():
-        if set(str(c) for c in cols) <= _SPACE_COLUMNS:
-            dim_name = SPACE_DIM
-        elif len(names) == 1:
-            dim_name = f"{names[0]}_columns"
-        else:
-            dim_name = "columns"
-        base, suffix = dim_name, 2
-        while dim_name in used:
-            dim_name = f"{base}_{suffix}"
-            suffix += 1
-        used.add(dim_name)
-        axis = ColumnAxis(dim=dim_name, labels=labels[cols])
-        for name in names:
-            axes[name] = axis
-
-    return axes
+        return np.unique(np.concatenate(list(fired.values()))).astype(np.float64) - clock.offset
 
 
 # Dimensions that are internal to color variables — never show as user combos
@@ -1105,49 +656,28 @@ def catalog_from_pynapple(
     if source_path is not None:
         pose_names = _discover_pose_keypoints(source_path)
 
-    feature_objs = {k: v for k, v in data.items() if isinstance(v, (nap.Tsd, nap.TsdFrame, nap.TsdTensor))}
-    axes = _column_axes(feature_objs)
-
-    combos: dict[str, ComboSpec] = {}
-    combos["individual"] = ComboSpec("individual", ("individual_0",), placeholder=True)
-
-    def _add_column_combo(key: str) -> None:
-        """Register the combo for *key*'s column axis, named as the loader
-        names it — one authority, so every combo the sidebar shows is one
-        ``select()`` actually reads."""
-        axis = axes.get(key)
-        if axis is not None and axis.dim not in combos:
-            combos[axis.dim] = ComboSpec(axis.dim, tuple(str(c) for c in axis.labels))
-
     features: list[str] = []
     changepoints: list[str] = []
     keypoint_names: list[str] = []
-
     for key, obj in data.items():
-        if isinstance(obj, nap.IntervalSet):
-            continue
-
         if isinstance(obj, nap.TsGroup):
-            if hasattr(obj, "metadata") and obj.metadata is not None:
-                if schema.changepoint_units(obj.metadata):
-                    changepoints.append(key)
-            continue
-
-        if isinstance(obj, (nap.Tsd, nap.TsdFrame, nap.TsdTensor)):
-            if key in pose_names:
-                keypoint_names.append(key)
-            else:
-                features.append(key)
-                _add_column_combo(key)
-
+            if schema.changepoint_units(obj.metadata):
+                changepoints.append(key)
+        elif isinstance(obj, (nap.Tsd, nap.TsdFrame, nap.TsdTensor)):
+            (keypoint_names if key in pose_names else features).append(key)
+    keypoint_names = sorted(keypoint_names)
     if keypoint_names:
-        keypoint_names = sorted(keypoint_names)
-        combos["keypoint"] = ComboSpec("keypoint", tuple(keypoint_names))
-        features.insert(0, "pose_estimation")
-        # The keypoints' columns are an axis like any other — and when a plain
-        # feature carries the same ones (x/y/z), it is literally the same axis,
-        # so both share the one combo instead of fighting over the selection.
-        _add_column_combo(keypoint_names[0])
+        features.insert(0, POSE_FEATURE)
+
+    # The store names every dim; the combos are read off it, so every combo
+    # the sidebar shows is one ``select()`` actually reads. A dim two features
+    # share (x/y/z as ``space``) is one combo, not two fighting over a selection.
+    store = PynappleStore(data, pose_names=keypoint_names)
+    combos: dict[str, ComboSpec] = {"individual": ComboSpec("individual", ("individual_0",), placeholder=True)}
+    for feature in features:
+        for dim, values in store.dims(feature).items():
+            if dim not in combos or combos[dim].placeholder:
+                combos[dim] = ComboSpec(dim, tuple(values))
 
     if features:
         combos["features"] = ComboSpec("features", tuple(features))

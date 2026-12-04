@@ -4,6 +4,7 @@ import numpy as np
 import pandas as pd
 import pytest
 
+from ethograph.io.query import SessionTrials
 from ethograph.io.time_model import (
     TimeRange,
     TrialVideoBounds,
@@ -147,11 +148,7 @@ def test_source_collection_trials():
     from ethograph.io.time_model import SourceCollection
 
     sc = SourceCollection()
-    sc.set_trials(
-        ids=[1, 2, 3],
-        starts=[0.0, 10.0, 25.0],
-        stops=[8.0, 20.0, 30.0],
-    )
+    sc.set_trials(SessionTrials.from_intervals([1, 2, 3], [0.0, 10.0, 25.0], [8.0, 20.0, 30.0]))
     assert sc.n_trials == 3
     assert sc.trial_range(0) == TimeRange(0.0, 8.0)
     assert sc.trial_offset(2) == 25.0
@@ -176,7 +173,7 @@ def test_session_range_reaches_data_past_the_trials():
             return np.array([]), np.array([])
 
     sc = SourceCollection()
-    sc.set_trials(ids=[1, 2], starts=[100.0, 200.0], stops=[150.0, 250.0])
+    sc.set_trials(SessionTrials.from_intervals([1, 2], [100.0, 200.0], [150.0, 250.0]))
     sc.add(_Source("spikes", 50.0, 4000.0))
     sc.add(_Source("empty", 0.0, 0.0))
     assert sc.session_range == TimeRange(50.0, 4000.0)
@@ -193,26 +190,6 @@ def test_tsgroup_source_extent_is_its_time_support():
     assert src.time_range == TimeRange(0.0, 3600.0)
     t, units = src.get_data(5.0, 15.0)
     assert t.tolist() == [10.0] and units.tolist() == [1]
-
-
-def test_source_collection_infer_stops():
-    from ethograph.io.time_model import SourceCollection
-
-    class _FakeSource:
-        def __init__(self, name, start, end):
-            self.name = name
-            self.time_range = TimeRange(start, end)
-            self.sampling_rate = None
-
-        def get_data(self, t0, t1):
-            return np.array([]), np.array([])
-
-    sc = SourceCollection()
-    sc.add(_FakeSource("sig", 0.0, 40.0))
-    sc.set_trials(ids=[1, 2], starts=[0.0, 15.0])
-
-    assert sc.trial_range(0) == TimeRange(0.0, 15.0)
-    assert sc.trial_range(1) == TimeRange(15.0, 40.0)
 
 
 # ---------------------------------------------------------------------------

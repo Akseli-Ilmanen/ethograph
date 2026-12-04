@@ -26,7 +26,9 @@ Pandas only, so the rules are unit-testable without Qt; the GUI
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
+from itertools import groupby
 from pathlib import Path
 
 import numpy as np
@@ -199,6 +201,78 @@ def review_trial(
     else:
         point = match_points(pred_point, final_point, tolerance_s=tolerance_s)
     return TrialReview(str(trial), run, state, point, tolerance_s)
+
+
+# ---------------------------------------------------------------------------
+# Where they differ
+# ---------------------------------------------------------------------------
+
+
+def _class_key(row: pd.Series) -> tuple[int, str]:
+    return int(row["labels"]), subject_str(row.get("individual_rec"))
+
+
+def _state_differences(pred: pd.DataFrame, final: pd.DataFrame) -> list[tuple[float, float]]:
+    """The stretches of time over which the two sides hold different sets of classes."""
+    edges: list[tuple[float, int, tuple[int, str], int]] = []
+    for side, df in enumerate((pred, final)):
+        for _, row in df.iterrows():
+            onset, offset = float(row["onset_s"]), float(row["offset_s"])
+            if int(row["labels"]) == 0 or np.isnan(onset) or np.isnan(offset):
+                continue
+            key = _class_key(row)
+            edges.append((onset, side, key, 1))
+            edges.append((offset, side, key, -1))
+    edges.sort(key=lambda edge: edge[0])
+
+    active: tuple[Counter, Counter] = (Counter(), Counter())
+    spans: list[tuple[float, float]] = []
+    differs, previous = False, 0.0
+    for time, group in groupby(edges, key=lambda edge: edge[0]):
+        if differs:
+            if spans and spans[-1][1] == previous:
+                spans[-1] = (spans[-1][0], time)
+            else:
+                spans.append((previous, time))
+        for _, side, key, delta in group:
+            active[side][key] += delta
+        differs = (+active[0]).keys() != (+active[1]).keys()
+        previous = time
+    return spans
+
+
+def _unmatched_points(points: pd.DataFrame, others: pd.DataFrame, tolerance_s: float) -> list[tuple[float, float]]:
+    """Each point of *points* with no point of its class in *others* within the tolerance."""
+    times: dict[tuple[int, str], list[float]] = {}
+    for _, row in others.iterrows():
+        times.setdefault(_class_key(row), []).append(float(row["onset_s"]))
+    out = []
+    for _, row in points.iterrows():
+        t = float(row["onset_s"])
+        if int(row["labels"]) != 0 and not any(abs(t - o) <= tolerance_s for o in times.get(_class_key(row), ())):
+            out.append((t, t))
+    return out
+
+
+def difference_spans(
+    pred: pd.DataFrame, final: pd.DataFrame, *, tolerance_s: float | None
+) -> list[tuple[float, float]]:
+    """Where one subject's *pred* and *final* rows disagree, as ``(start, end)`` spans in onset order.
+
+    State labels are compared moment by moment: a span covers every stretch
+    where the classes on the two sides are not the same set (a missing label,
+    an extra one, another class, another receiver, a boundary placed
+    elsewhere). A point label with no point of its class within *tolerance_s*
+    on the other side is a zero-width span; without a tolerance point labels
+    are not judged, as in :func:`review_trial`.
+    """
+    pred_state, pred_point = _split(pred)
+    final_state, final_point = _split(final)
+    spans = _state_differences(pred_state, final_state)
+    if tolerance_s is not None:
+        spans += _unmatched_points(pred_point, final_point, tolerance_s)
+        spans += _unmatched_points(final_point, pred_point, tolerance_s)
+    return sorted(spans)
 
 
 # ---------------------------------------------------------------------------

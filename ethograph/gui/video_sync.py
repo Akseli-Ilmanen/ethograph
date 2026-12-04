@@ -106,7 +106,7 @@ class VideoSync(QObject):
     # frame_to_time / time_to_frame speak the DISPLAY clock (the plot axis):
     # trial-relative in trial basis, session-absolute in session basis. The
     # video itself stays a per-trial decode; the display offset is pulled per
-    # call so scope changes need no re-sync (same pattern as PynappleLoader).
+    # call so scope changes need no re-sync (same pattern as SessionLoader.clock).
 
     def _display_offset(self) -> float:
         """Shift from trial-relative time to the plot axis's clock."""

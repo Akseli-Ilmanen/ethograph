@@ -91,7 +91,7 @@ class FileSource:
         self._loader = loader
         # Display-clock time of the file's sample 0. A callable is resolved
         # per access, so basis/trial changes need no source rebuild (same
-        # pulled-offset pattern as PynappleLoader.display_offset).
+        # pulled-offset pattern as SessionLoader.display_offset).
         self._start_time = start_time
         self._channel = channel
         self._rate = float(loader.rate)

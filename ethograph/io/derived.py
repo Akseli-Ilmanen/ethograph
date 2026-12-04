@@ -423,7 +423,7 @@ class DerivedLoader:
     """A :class:`~ethograph.io.catalog.DataLoader` plus user-derived features.
 
     Every attribute it does not define itself is forwarded to the wrapped
-    loader, so ``update_ds``, ``backend``, ``dims`` and friends keep working
+    loader, so ``invalidate``, ``backend``, ``dims`` and friends keep working
     and callers never need to know they hold a wrapper.  Registering a feature
     also appends it to the wrapped catalog, which is what makes it appear in
     the features combo and the add-panel popup without touching either.

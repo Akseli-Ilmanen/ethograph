@@ -18,6 +18,7 @@ from typing import Optional
 import numpy as np
 import pyqtgraph as pg
 from qtpy.QtCore import Qt
+from qtpy.QtWidgets import QGraphicsRectItem
 
 from .plots_base import BasePlot
 
@@ -28,6 +29,12 @@ MAX_NAMED_LANES = 24
 _ROW_HIGHLIGHT_ALPHA = 60
 #: Behind the labels (``Z_INDEX_LABELS``), so a highlighted row's periods stay on top.
 _Z_ROW_HIGHLIGHT = -20
+
+#: Where a prediction set and the working labels differ: a red bar along the
+#: panel's bottom, this tall on its 0–1 axis, above the labels and the curve.
+_DIFFERENCE_COLOR = (255, 0, 0)
+_DIFFERENCE_HEIGHT = 0.18
+_Z_DIFFERENCE = 20
 
 
 class LabelRibbonPlot(BasePlot):
@@ -92,6 +99,7 @@ class PredictionPanelPlot(LabelRibbonPlot):
         self.lanes: dict[int, tuple[float, float]] | None = None
         self._lane_names: list[str] = []
         self._row_highlights: list[pg.LinearRegionItem] = []
+        self._difference_items: list[QGraphicsRectItem] = []
 
     def set_lanes(self, mappings: dict[int, dict] | None) -> bool:
         """Give every class of *mappings* its own row, in its order, first on top; ``None`` is one shared row.
@@ -146,6 +154,23 @@ class PredictionPanelPlot(LabelRibbonPlot):
             band.setZValue(_Z_ROW_HIGHLIGHT)
             self.plot_item.addItem(band, ignoreBounds=True)
             self._row_highlights.append(band)
+
+    def set_differences(self, spans: list[tuple[float, float]]) -> None:
+        """Mark *spans* (display clock) with a red bar along the bottom: where this set and the labels differ.
+
+        A span too short to see, or of no width at all (a point event), still
+        shows as a red tick: the outline is drawn in pixels.
+        """
+        for item in self._difference_items:
+            self.plot_item.removeItem(item)
+        self._difference_items = []
+        for start, end in spans:
+            bar = QGraphicsRectItem(start, 0.0, end - start, _DIFFERENCE_HEIGHT)
+            bar.setBrush(pg.mkBrush(_DIFFERENCE_COLOR))
+            bar.setPen(pg.mkPen(_DIFFERENCE_COLOR, width=2))
+            bar.setZValue(_Z_DIFFERENCE)
+            self.plot_item.addItem(bar, ignoreBounds=True)
+            self._difference_items.append(bar)
 
     def lane_label_at(self, y: float) -> int | None:
         """The class whose row holds *y*, or ``None`` on a panel without rows."""

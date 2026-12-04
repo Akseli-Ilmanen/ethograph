@@ -241,6 +241,9 @@ class AppStateSpec:
         # import_labels_nc_data — it says how the user wants imports to
         # behave, not something tied to one dataset.
         "merge_imported_predictions": (bool, False, True),
+        # Import Predictions panel's "Mark differences" checkbox: a red bar on
+        # each prediction panel where its set and the working labels differ.
+        "pred_show_differences": (bool, True, True),
         "keypoints": (list[str], [], False),
         # Global preference: the "Import labels" checkbox is remembered across
         # datasets (gui_settings.yaml). Safe as a sticky global because the
@@ -273,6 +276,12 @@ class AppStateSpec:
         # disturb the main GUI's speed) but, like the rest of the grid
         # layout, sticky across sessions rather than resetting on every open.
         "video_grid_speed_pct": (float, 100.0, True),
+        # The most frames per second a video-grid clip drawn by a panel is
+        # rendered at (each frame is a render): a viewing habit, like the rest.
+        "video_grid_panel_max_fps": (float, 30.0, True),
+        "video_grid_minimal": (bool, False, True),
+        # What the video grid draws clips from: a panel's title, "" for video.
+        "video_grid_source": (str, "", True),
         # The burst scatter's behaviour PCA: how finely behaviour is windowed
         # is the user's question, not the dataset's, so it follows them.
         "burst_pca_window_s": (float, 0.2, True),

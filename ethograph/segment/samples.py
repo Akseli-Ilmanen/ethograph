@@ -28,7 +28,8 @@ from ethograph.features.columns import (
     extract_features,
     sampling_rate,
 )
-from ethograph.io.catalog import INDIVIDUAL_DIMS, SPACE_DIM
+from ethograph.io.catalog import INDIVIDUAL_DIMS
+from ethograph.io.query import SPACE_DIM
 from ethograph.io.schema import CHANGEPOINT_FEATURE, is_normalise, kind_of
 from ethograph.labels.intervals import load_label_mapping, states_only
 from ethograph.segment.config import SegmentConfig

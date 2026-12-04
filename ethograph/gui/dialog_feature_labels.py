@@ -64,7 +64,8 @@ from ethograph.gui.widgets_ephys import (
     INSTANT_RATE_FEATURE,
     SPIKE_RATE_FEATURES,
 )
-from ethograph.io.catalog import INDIVIDUAL_DIMS, SPACE_DIM
+from ethograph.io.catalog import INDIVIDUAL_DIMS
+from ethograph.io.query import SPACE_DIM
 from ethograph.labels.feature_events import (
     ABOVE,
     BELOW,

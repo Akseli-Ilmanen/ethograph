@@ -8,7 +8,7 @@ import pytest
 import xarray as xr
 import yaml
 
-from ethograph.io.catalog import XarrayLoader
+from ethograph.io.catalog import SessionLoader
 from ethograph.labels import label_inputs as li
 from ethograph.labels import onset_model as om
 
@@ -134,7 +134,7 @@ def test_make_targets_outside_range_raises():
 
 
 def test_extract_features_shape():
-    loader = XarrayLoader(_make_ds(3.0))
+    loader = SessionLoader.for_dataset(_make_ds(3.0))
     time, data = om.extract_features(loader, FEATURES)
     assert data.shape == (len(time), 2)
     assert np.isclose(om.sampling_rate(time), 50.0)
@@ -145,13 +145,13 @@ def test_extract_features_rejects_rate_mismatch():
     t_aux = np.arange(0.0, 10.0, 1.0 / 100.0)
     ds["audio"] = ("time_aux", np.zeros(t_aux.size))
     ds = ds.assign_coords(time_aux=t_aux)
-    loader = XarrayLoader(ds)
+    loader = SessionLoader.for_dataset(ds)
     with pytest.raises(ValueError, match="[Ss]ampling-rate mismatch"):
         om.extract_features(loader, {**FEATURES, "audio": {}})
 
 
 def test_extract_features_missing_feature_raises():
-    loader = XarrayLoader(_make_ds(3.0))
+    loader = SessionLoader.for_dataset(_make_ds(3.0))
     with pytest.raises(ValueError, match="not available"):
         om.extract_features(loader, {"nope": {}})
 
@@ -174,7 +174,7 @@ def test_derivative_column_follows_the_value_it_is_taken_from():
 
 
 def test_extract_features_derivative_is_np_gradient():
-    loader = XarrayLoader(_make_ds(3.0))
+    loader = SessionLoader.for_dataset(_make_ds(3.0))
     time, data = om.extract_features(loader, FEATURES, derivatives=["signal"])
     assert data.shape == (len(time), 4)
     for value, derivative in ((0, 1), (2, 3)):
@@ -184,7 +184,7 @@ def test_extract_features_derivative_is_np_gradient():
 def test_extract_model_features_reads_the_config_derivatives():
     config = _make_config()
     config.derivatives = ["signal"]
-    loader = XarrayLoader(_make_ds(3.0))
+    loader = SessionLoader.for_dataset(_make_ds(3.0))
     _time, data = om.extract_model_features(loader, config)
     assert data.shape[1] == len(config.columns()) == 4
 
@@ -272,7 +272,7 @@ class TestRetarget:
     def test_the_repinned_columns_are_the_other_animal_s(self):
         """The contract: re-pinning reads exactly what a config written for
         that animal would, in the same order."""
-        loader = XarrayLoader(_make_two_animal_ds(2.0, 6.0))
+        loader = SessionLoader.for_dataset(_make_two_animal_ds(2.0, 6.0))
         retargeted = om.extract_model_features(loader, om.retarget_individual(_animal_config(), "Ivy"))
         native = om.extract_model_features(loader, _animal_config("Ivy"))
         assert np.array_equal(retargeted[1], native[1])
@@ -282,7 +282,7 @@ class TestRetarget:
         config = _animal_config(name=name)
         om.save_config(config)
         for i, (t_freddy, t_ivy) in enumerate([(1.5, 7.0), (3.2, 8.4), (5.0, 1.1), (6.7, 2.9), (2.4, 5.6), (7.3, 4.2)]):
-            loader = XarrayLoader(_make_two_animal_ds(t_freddy, t_ivy, seed=i))
+            loader = SessionLoader.for_dataset(_make_two_animal_ds(t_freddy, t_ivy, seed=i))
             time, data = om.extract_model_features(loader, config)
             om.write_trial_training_data(config.name, "sess-freddy", i + 1, time, data, {3: t_freddy})
         om.train_model(config.name)
@@ -292,7 +292,7 @@ class TestRetarget:
         config = self._train_on_freddy()
         bundle = om.load_bundle(config.name)
 
-        loader = XarrayLoader(_make_two_animal_ds(1.0, 6.4, seed=99))
+        loader = SessionLoader.for_dataset(_make_two_animal_ds(1.0, 6.4, seed=99))
         read_config = om.retarget_individual(om.bundle_config(bundle), "Ivy")
         time, data = om.extract_model_features(loader, read_config)
         prediction = om.predict_events(bundle, time, data)[3]
@@ -331,7 +331,7 @@ def test_train_and_predict_recovers_event():
 
     event_times = [1.5, 3.2, 5.0, 6.7, 8.1, 2.4, 4.9, 7.3]
     for i, t_event in enumerate(event_times):
-        loader = XarrayLoader(_make_ds(t_event, seed=i))
+        loader = SessionLoader.for_dataset(_make_ds(t_event, seed=i))
         time, data = om.extract_features(loader, config.features)
         om.write_trial_training_data(config.name, "sess-a", i + 1, time, data, {3: t_event})
     om.write_session_meta(config.name, "sess-a", {"n_trials": len(event_times)})
@@ -344,7 +344,7 @@ def test_train_and_predict_recovers_event():
 
     bundle = om.load_bundle(config.name)
     t_true = 4.2
-    loader = XarrayLoader(_make_ds(t_true, seed=99))
+    loader = SessionLoader.for_dataset(_make_ds(t_true, seed=99))
     time, data = om.extract_features(loader, config.features)
     predictions = om.predict_events(bundle, time, data)
     assert set(predictions) == {3}
@@ -359,7 +359,7 @@ def test_two_targets_predicted_together():
 
     events = [(1.5, 6.0), (3.2, 8.0), (5.0, 1.2), (6.7, 2.5), (8.1, 4.0), (2.4, 7.1)]
     for i, (t_peck, t_land) in enumerate(events):
-        loader = XarrayLoader(_make_ds(t_peck, seed=i, t_second=t_land))
+        loader = SessionLoader.for_dataset(_make_ds(t_peck, seed=i, t_second=t_land))
         time, data = om.extract_features(loader, config.features)
         om.write_trial_training_data(config.name, "sess-a", i + 1, time, data, {3: t_peck, 4: t_land})
 
@@ -368,7 +368,7 @@ def test_two_targets_predicted_together():
 
     bundle = om.load_bundle(config.name)
     assert set(bundle["models"]) == {3, 4}
-    loader = XarrayLoader(_make_ds(4.2, seed=99, t_second=8.4))
+    loader = SessionLoader.for_dataset(_make_ds(4.2, seed=99, t_second=8.4))
     time, data = om.extract_features(loader, config.features)
     result = om.predict_trial(bundle, time, data)
     predictions = result.events
@@ -387,7 +387,7 @@ def test_target_without_training_data_raises():
     """A target no stored trial carries cannot be trained — say so."""
     config = _make_config(targets={3: "peck", 4: "land"})
     om.save_config(config)
-    loader = XarrayLoader(_make_ds(2.0))
+    loader = SessionLoader.for_dataset(_make_ds(2.0))
     time, data = om.extract_features(loader, config.features)
     om.write_trial_training_data(config.name, "sess-a", 1, time, data, {3: 2.0})
     with pytest.raises(ValueError, match="No training trial carries 'land'"):
@@ -507,7 +507,7 @@ class TestCalibration:
         config = _make_config()
         om.save_config(config)
         for i, t_event in enumerate([1.5, 3.2, 5.0, 6.7, 8.1, 2.4]):
-            loader = XarrayLoader(_make_ds(t_event, seed=i))
+            loader = SessionLoader.for_dataset(_make_ds(t_event, seed=i))
             time, data = om.extract_features(loader, config.features)
             om.write_trial_training_data(config.name, "sess-a", i + 1, time, data, {3: t_event})
         summary = om.train_model(config.name)
@@ -515,7 +515,7 @@ class TestCalibration:
 
         bundle = om.load_bundle(config.name)
         assert isinstance(bundle["calibration"][3], om.TargetCalibration)
-        loader = XarrayLoader(_make_ds(4.2, seed=99))
+        loader = SessionLoader.for_dataset(_make_ds(4.2, seed=99))
         time, data = om.extract_features(loader, config.features)
         result = om.predict_trial(bundle, time, data)
         # The label's number is the statistic the held-out record chose,
@@ -552,13 +552,13 @@ def test_train_without_data_raises():
 def test_predict_rejects_rate_mismatch():
     config = _make_config()
     om.save_config(config)
-    loader = XarrayLoader(_make_ds(2.0))
+    loader = SessionLoader.for_dataset(_make_ds(2.0))
     time, data = om.extract_features(loader, config.features)
     om.write_trial_training_data(config.name, "sess-a", 1, time, data, {3: 2.0})
     om.train_model(config.name)
     bundle = om.load_bundle(config.name)
 
-    other = XarrayLoader(_make_ds(2.0, fs=100.0))
+    other = SessionLoader.for_dataset(_make_ds(2.0, fs=100.0))
     time_other, data_other = om.extract_features(other, config.features)
     with pytest.raises(ValueError, match="[Ss]ampling-rate mismatch"):
         om.predict_events(bundle, time_other, data_other)
@@ -684,7 +684,7 @@ class TestLabelInputConfig:
 
     def test_extraction_appends_the_label_columns(self):
         config = self._config()
-        loader = XarrayLoader(_make_ds(3.0))
+        loader = SessionLoader.for_dataset(_make_ds(3.0))
         time, data = om.extract_model_features(loader, config, labels=_labels_df([_state_row(5, 2.0, 4.0)]))
         assert data.shape == (time.size, len(config.column_names()))
         assert np.array_equal(data[:, 2] > 0, (time >= 2.0) & (time <= 4.0))
@@ -695,7 +695,7 @@ class TestLabelInputConfig:
         ds = _make_ds(3.0)
         shifted = ds.assign_coords(time=ds["time"].values + 100.0)
         time, data = om.extract_model_features(
-            XarrayLoader(shifted), config, labels=_labels_df([_state_row(5, 2.0, 4.0)]), shift=100.0
+            SessionLoader.for_dataset(shifted), config, labels=_labels_df([_state_row(5, 2.0, 4.0)]), shift=100.0
         )
         trial_time = time - 100.0
         assert np.array_equal(data[:, 2] > 0, (trial_time >= 2.0) & (trial_time <= 4.0))
@@ -703,7 +703,7 @@ class TestLabelInputConfig:
     def test_labels_are_required_when_the_config_reads_them(self):
         config = self._config()
         with pytest.raises(ValueError, match="reads existing labels"):
-            om.extract_model_features(XarrayLoader(_make_ds(3.0)), config)
+            om.extract_model_features(SessionLoader.for_dataset(_make_ds(3.0)), config)
 
     def test_a_target_cannot_be_its_own_input(self):
         """At training the label is there; at inference it is not, because
@@ -770,7 +770,7 @@ def test_a_model_can_time_an_event_off_a_label_alone():
 
     for i, t_event in enumerate([1.5, 3.2, 5.0, 6.7, 8.1, 2.4, 4.9, 7.3]):
         labels = _labels_df([_state_row(5, t_event - 1.0, t_event)])
-        time, data = om.extract_model_features(XarrayLoader(_noise_ds(i)), config, labels=labels)
+        time, data = om.extract_model_features(SessionLoader.for_dataset(_noise_ds(i)), config, labels=labels)
         om.write_trial_training_data(config.name, "sess-a", i + 1, time, data, {3: t_event})
     om.train_model(config.name)
 
@@ -778,5 +778,5 @@ def test_a_model_can_time_an_event_off_a_label_alone():
     assert bundle["columns"] == config.column_names()
     t_true = 4.2
     labels = _labels_df([_state_row(5, t_true - 1.0, t_true)])
-    time, data = om.extract_model_features(XarrayLoader(_noise_ds(99)), config, labels=labels)
+    time, data = om.extract_model_features(SessionLoader.for_dataset(_noise_ds(99)), config, labels=labels)
     assert abs(om.predict_events(bundle, time, data)[3].time - t_true) <= 0.2

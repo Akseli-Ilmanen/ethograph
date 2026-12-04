@@ -22,7 +22,9 @@ from qtpy.QtWidgets import (
     QDoubleSpinBox,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QSizePolicy,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -752,6 +754,9 @@ class SpacePlot(IndividualPinMixin, QWidget):
         self._dock_name = "Space Plot"
 
         self._store: DataLoader | None = None
+        #: ``(t0, t1)`` read instead of the window — a video-grid clip renders a
+        #: copy of this panel over another trial's span.
+        self.clip_window: tuple[float, float] | None = None
 
         # --- Layout ---
         root = QVBoxLayout()
@@ -810,6 +815,11 @@ class SpacePlot(IndividualPinMixin, QWidget):
         self._dim_rows.setSpacing(4)
         self._dim_combos: dict[str, QComboBox] = {}
         self._current_dim_values: dict[str, str | None] = {}
+        #: Further values of a dim drawn beside the combo's own: ``{dim: [value, …]}``.
+        self._also: dict[str, list[str]] = {}
+        self._also_buttons: dict[str, QToolButton] = {}
+        #: ``(X, Y, Z)`` of each further trajectory, on the main trajectory's clock.
+        self._extra_trajectories: list[tuple] = []
 
         # Last row: color combo
         color_row = QHBoxLayout()
@@ -1158,6 +1168,7 @@ class SpacePlot(IndividualPinMixin, QWidget):
             if w is not None:
                 w.deleteLater()
         self._dim_combos = {}
+        self._also_buttons = {}
         self._current_dim_values = {}
 
     def _rebuild_dim_combos(self):
@@ -1192,10 +1203,50 @@ class SpacePlot(IndividualPinMixin, QWidget):
                     combo.setCurrentIndex(idx)
             combo.currentIndexChanged.connect(lambda _i, d=dim: self._on_dim_changed(d))
             layout.addWidget(combo)
+            if dim not in INDIVIDUAL_DIMS and len(vals) > 1:
+                button = QToolButton()
+                button.setPopupMode(QToolButton.InstantPopup)
+                button.setToolTip(f"Draw the trajectory of further {dim} values beside the selected one")
+                button.setMenu(QMenu(button))
+                layout.addWidget(button)
+                self._also_buttons[dim] = button
+                self._also[dim] = [v for v in self._also.get(dim, []) if v in vals]
+                self._fill_also_menu(dim, list(vals))
 
             self._dim_rows.addWidget(row)
             self._dim_combos[dim] = combo
             self._current_dim_values[dim] = combo.currentText()
+
+    def _fill_also_menu(self, dim: str, values: list[str]) -> None:
+        button = self._also_buttons[dim]
+        menu = button.menu()
+        menu.clear()
+        for value in values:
+            action = menu.addAction(value)
+            action.setCheckable(True)
+            action.setChecked(value in self._also.get(dim, []))
+            action.toggled.connect(lambda on, v=value, d=dim: self._toggle_also(d, v, on))
+        count = len(self._also.get(dim, []))
+        button.setText(f"+{count}" if count else "+")
+
+    def _toggle_also(self, dim: str, value: str, on: bool) -> None:
+        kept = [v for v in self._also.get(dim, []) if v != value]
+        self._also[dim] = [*kept, value] if on else kept
+        count = len(self._also[dim])
+        self._also_buttons[dim].setText(f"+{count}" if count else "+")
+        if self._store is not None:
+            self._update_plot()
+
+    def also_selections(self) -> list[dict[str, str]]:
+        """One selection override per further trajectory: a dim's ticked values other than its combo's."""
+        own = self._get_dim_selections()
+        return [
+            {dim: value}
+            for dim, values in self._also.items()
+            if dim in self._dim_combos
+            for value in values
+            if value != own.get(dim)
+        ]
 
     def _populate_color_combo(self):
         """Color combo: "Labels" (default label-highlight mode) + all features."""
@@ -1325,6 +1376,7 @@ class SpacePlot(IndividualPinMixin, QWidget):
                 d: c.currentText() for d, c in self._dim_combos.items() if c.currentText() and d not in INDIVIDUAL_DIMS
             },
             "color": self.color_combo.currentText() or None,
+            "also": {d: list(v) for d, v in self._also.items() if v},
             **({"individual": self.pinned_individual} if self.pinned_individual else {}),
         }
 
@@ -1340,6 +1392,7 @@ class SpacePlot(IndividualPinMixin, QWidget):
 
         # Before the combos: the individual combo is built from the pin.
         IndividualPinMixin.set_pinned_individual(self, settings.get("individual"))
+        self._also = {d: list(v) for d, v in (settings.get("also") or {}).items()}
         _set(self.feature_combo, settings.get("feature"))
         self._populate_space_dim_combo()
         _set(self.space_dim_combo, settings.get("space_dim"))
@@ -1399,7 +1452,7 @@ class SpacePlot(IndividualPinMixin, QWidget):
         color_var = self.color_variable()
 
         selections = self._get_dim_selections()
-        t0, t1 = self._get_window_time_range()
+        t0, t1 = self.clip_window or self._get_window_time_range()
         if t0 is None or t1 is None:
             wb = self.app_state.window_bounds
             if wb is not None:
@@ -1454,6 +1507,18 @@ class SpacePlot(IndividualPinMixin, QWidget):
         use_3d = view_3d and data_z is not None
         locked = getattr(self.app_state, "space_lock_axes", False)
 
+        extras: list[tuple] = []
+        for override in self.also_selections():
+            pins = {**selections, **override}
+            _, ex, _ = _select_axis(store, feature, {**pins, space_dim: x_val}, t0=t0, t1=t1)
+            _, ey, _ = _select_axis(store, feature, {**pins, space_dim: y_val}, t0=t0, t1=t1)
+            ez = None
+            if use_3d:
+                _, ez, _ = _select_axis(store, feature, {**pins, space_dim: z_val}, t0=t0, t1=t1)
+            if ex is None or ey is None or (use_3d and ez is None) or min(len(ex), len(ey)) < n:
+                continue
+            extras.append((ex[:n], ey[:n], ez[:n] if ez is not None else None))
+
         # Save current ranges before touching the widget
         saved_ranges = self._capture_ranges() if locked else None
 
@@ -1463,6 +1528,11 @@ class SpacePlot(IndividualPinMixin, QWidget):
         rebuilt = self._ensure_plot_widget(use_3d)
         self._clear_dynamic_items()
 
+        for ex, ey, ez in extras:
+            if use_3d:
+                _render_3d(self.space_widget, ex, ey, ez)
+            else:
+                _render_2d(self.space_widget, ex, ey)
         if use_3d:
             _render_3d(self.space_widget, data_x, data_y, data_z, color_data)
             if rebuilt:
@@ -1488,6 +1558,7 @@ class SpacePlot(IndividualPinMixin, QWidget):
         self._draw_live_points()
 
         self._trajectory_pos = (data_x, data_y, data_z)
+        self._extra_trajectories = extras
         self._trajectory_times = times
         self._draw_grid()
         self.is_3d = use_3d
@@ -1525,6 +1596,23 @@ class SpacePlot(IndividualPinMixin, QWidget):
             return
         if (t < t0 + span * 0.25 or t > t1 - span * 0.25) and not self._slide_timer.isActive():
             self._slide_timer.start()
+
+    def seek_now(self, t: float) -> None:
+        """Move the marker to *t*, sliding the window at once instead of on the
+        slide timer — offscreen rendering draws frame after frame with no event loop."""
+        self.update_time_marker(t)
+        if self._slide_timer.isActive():
+            self._slide_timer.stop()
+            self._update_plot()
+
+    @property
+    def drawn_times(self) -> np.ndarray | None:
+        """The clock of the trajectory on the canvas."""
+        return self._trajectory_times
+
+    @property
+    def canvas_widget(self) -> QWidget | None:
+        return self.space_widget
 
     def _ensure_plot_widget(self, view_3d: bool) -> bool:
         """(Re)create the plot widget only when the 2D/3D type changes."""
@@ -1754,7 +1842,6 @@ class SpacePlot(IndividualPinMixin, QWidget):
         if not self.space_widget or self._trajectory_pos is None or self._trajectory_times is None:
             return
 
-        X, Y, Z = self._trajectory_pos
         times = self._trajectory_times
 
         i0 = int(np.searchsorted(times, start_time))
@@ -1771,43 +1858,37 @@ class SpacePlot(IndividualPinMixin, QWidget):
 
         is_gl = isinstance(self.space_widget, gl.GLViewWidget)
 
-        if is_gl:
-            for item in list(self.space_widget.items):
-                if getattr(item, "_is_trajectory", False) or getattr(item, "_is_highlight", False):
-                    self.space_widget.removeItem(item)
+        self._clear_dynamic_items()
+        for X, Y, Z in (self._trajectory_pos, *self._extra_trajectories):
+            if is_gl:
+                z_arr = Z if Z is not None else np.zeros_like(X)
+                xyz = np.column_stack([X, Y, z_arr]).astype(np.float32)
+                bg_pos, _ = gl_line_segments(xyz)
+                bg = gl.GLLinePlotItem(pos=bg_pos, color=(0.7, 0.7, 0.7, 0.5), width=2, antialias=True, mode="lines")
+                bg._is_trajectory = True
+                self.space_widget.addItem(bg)
 
-            z_arr = Z if Z is not None else np.zeros_like(X)
-            xyz = np.column_stack([X, Y, z_arr]).astype(np.float32)
-            bg_pos, _ = gl_line_segments(xyz)
-            bg = gl.GLLinePlotItem(pos=bg_pos, color=(0.7, 0.7, 0.7, 0.5), width=2, antialias=True, mode="lines")
-            bg._is_trajectory = True
-            self.space_widget.addItem(bg)
+                seg, _ = gl_line_segments(xyz[i0 : i1 + 1])
+                if len(seg) > 1:
+                    hl = gl.GLLinePlotItem(pos=seg, color=(rf, gf, bf, 1), width=5, antialias=True, mode="lines")
+                    hl._is_highlight = True
+                    self.space_widget.addItem(hl)
+            else:
+                plot_item = self.space_widget.getPlotItem()
+                bg = pg.PlotCurveItem(x=X, y=Y, pen=pg.mkPen(color=(180, 180, 180, 128), width=2), connect="finite")
+                bg._is_trajectory = True
+                plot_item.addItem(bg)
 
-            seg, _ = gl_line_segments(xyz[i0 : i1 + 1])
-            if len(seg) > 1:
-                hl = gl.GLLinePlotItem(pos=seg, color=(rf, gf, bf, 1), width=5, antialias=True, mode="lines")
-                hl._is_highlight = True
-                self.space_widget.addItem(hl)
-        else:
-            plot_item = self.space_widget.getPlotItem()
-            for item in list(plot_item.items):
-                if getattr(item, "_is_trajectory", False) or getattr(item, "_is_highlight", False):
-                    plot_item.removeItem(item)
-
-            bg = pg.PlotCurveItem(x=X, y=Y, pen=pg.mkPen(color=(180, 180, 180, 128), width=2), connect="finite")
-            bg._is_trajectory = True
-            plot_item.addItem(bg)
-
-            x_seg, y_seg = X[i0 : i1 + 1], Y[i0 : i1 + 1]
-            if len(x_seg) > 1:
-                hl = pg.PlotCurveItem(
-                    x=x_seg,
-                    y=y_seg,
-                    pen=pg.mkPen(color=(r8, g8, b8), width=4),
-                    connect="finite",
-                )
-                hl._is_highlight = True
-                plot_item.addItem(hl)
+                x_seg, y_seg = X[i0 : i1 + 1], Y[i0 : i1 + 1]
+                if len(x_seg) > 1:
+                    hl = pg.PlotCurveItem(
+                        x=x_seg,
+                        y=y_seg,
+                        pen=pg.mkPen(color=(r8, g8, b8), width=4),
+                        connect="finite",
+                    )
+                    hl._is_highlight = True
+                    plot_item.addItem(hl)
 
     def clear_time_highlight(self):
         """Forget the sticky label highlight and remove its items.

@@ -18,7 +18,7 @@ import yaml
 
 import ethograph as eto
 from ethograph.features import columns as fc
-from ethograph.io.catalog import XarrayLoader
+from ethograph.io.catalog import SessionLoader
 from ethograph.labels.tsv_store import save_labels_tsv
 from ethograph.segment.config import load_config
 from ethograph.segment.materialise import materialise, read_layout
@@ -102,7 +102,7 @@ def test_extract_features_stacks_what_enumerate_columns_names(degrees: bool):
     """The two functions expand independently; a disagreement would silently
     mislabel every column downstream of it."""
     ds = _angle_ds("deg" if degrees else "rad", degrees)
-    loader = XarrayLoader(ds)
+    loader = SessionLoader.for_dataset(ds)
     features = {"heading": {}, "speed": {}}
     time, data = fc.extract_features(loader, features, sin_cos=["heading"])
 
@@ -116,7 +116,7 @@ def test_extract_features_stacks_what_enumerate_columns_names(degrees: bool):
 
 
 def test_sin_cos_naming_a_feature_that_is_not_selected_is_an_error():
-    loader = XarrayLoader(_angle_ds("rad", degrees=False))
+    loader = SessionLoader.for_dataset(_angle_ds("rad", degrees=False))
     with pytest.raises(ValueError, match="sin_cos names"):
         fc.extract_features(loader, {"speed": {}}, sin_cos=["heading"])
 

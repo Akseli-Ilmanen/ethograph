@@ -19,7 +19,7 @@ import numpy as np
 import xarray as xr
 
 if TYPE_CHECKING:
-    pass
+    from ethograph.io.query import SessionTrials
 
 
 # ---------------------------------------------------------------------------
@@ -128,7 +128,8 @@ def compute_trial_video_bounds(
     Priority for trial duration:
     1. ``nwb_alignment.stop_time(trial)`` — authoritative when available
     2. ``source_collection`` trial bookmark — trials detected in the data
-       (e.g. a pynapple trials IntervalSet) when there is no alignment file
+       (e.g. a pynapple trials IntervalSet) when there is no alignment file;
+       a bookmark that ends where its trial's data ends is not timing and is skipped
     3. Video file duration (probed from file)
     4. ``source_collection.union_range`` — last resort
     """
@@ -150,7 +151,8 @@ def compute_trial_video_bounds(
     # 2. Trial bookmarks from the data itself — without this, an alignment-free
     #    pynapple session fell straight to union_range and every "trial" window
     #    spanned the whole recording.
-    if (trial_end is None or trial_end <= 0) and source_collection is not None:
+    bookmarks = source_collection.trials if source_collection is not None else None
+    if (trial_end is None or trial_end <= 0) and bookmarks is not None and bookmarks.stops_given:
         idx = source_collection.trial_index(trial_id)
         if idx is not None:
             duration = source_collection.trial_range(idx).duration
@@ -264,8 +266,7 @@ class SourceCollection:
 
     def __init__(self) -> None:
         self._sources: dict[str, TimeSource] = {}
-        self._trial_intervals: list[tuple[float, float]] = []
-        self._trial_ids: list[int | str] = []
+        self._trials: SessionTrials | None = None
 
     # -- Source management --------------------------------------------------
 
@@ -278,35 +279,23 @@ class SourceCollection:
 
     # -- Trial bookmarks ----------------------------------------------------
 
-    def set_trials(
-        self,
-        ids: list[int | str],
-        starts: list[float],
-        stops: list[float] | None = None,
-    ) -> None:
-        """Set trial intervals.
+    def set_trials(self, trials: SessionTrials | None) -> None:
+        """Set the session's trials — the same object every query is restricted by."""
+        self._trials = trials
 
-        Parameters
-        ----------
-        ids
-            Trial identifiers.
-        starts
-            Session-absolute start time for each trial.
-        stops
-            Session-absolute stop time for each trial.  If ``None``,
-            inferred as ``start[i+1]`` for all but the last trial;
-            the last trial's stop is the max of all source time ranges.
-        """
-        if stops is None:
-            stops = []
-            for i in range(len(starts)):
-                if i < len(starts) - 1:
-                    stops.append(starts[i + 1])
-                else:
-                    ur = self.union_range
-                    stops.append(ur.end_s if ur else starts[i])
-        self._trial_ids = list(ids)
-        self._trial_intervals = list(zip(starts, stops))
+    @property
+    def trials(self) -> SessionTrials | None:
+        return self._trials
+
+    @property
+    def _trial_intervals(self) -> list[tuple[float, float]]:
+        if self._trials is None:
+            return []
+        return list(zip(self._trials.starts.tolist(), self._trials.stops.tolist(), strict=True))
+
+    @property
+    def _trial_ids(self) -> list[int | str]:
+        return [] if self._trials is None else list(self._trials.ids)
 
     @property
     def trial_ids(self) -> list[int | str]:
@@ -339,10 +328,7 @@ class SourceCollection:
 
     def trial_index(self, trial_id) -> int | None:
         """Index of *trial_id* in the trial bookmarks (int/str tolerant)."""
-        for i, tid in enumerate(self._trial_ids):
-            if tid == trial_id or str(tid) == str(trial_id):
-                return i
-        return None
+        return None if self._trials is None else self._trials.index(trial_id)
 
     def to_session(self, trial_id, t_rel: float) -> float:
         """Trial-relative time within *trial_id* → session-absolute time.

@@ -23,8 +23,7 @@ import ethograph as eto
 from ethograph.io import schema
 from ethograph.io.catalog import (
     DataCatalog,
-    PynappleLoader,
-    XarrayLoader,
+    SessionLoader,
     catalog_from_pynapple,
     catalog_from_xarray,
 )
@@ -43,6 +42,7 @@ from ethograph.io.nwb_alignment import (
     discover_nwb,
     make_nwb_alignment,
 )
+from ethograph.io.query import SessionTrials, TrialTreeStore, is_time_dim
 from ethograph.io.session_layout import (
     SETTINGS_DIRNAME,
     adopt_legacy_files,
@@ -98,7 +98,7 @@ def _is_pynapple_file(file_path: str) -> bool:
 
 def _has_pynapple_files(folder: Path) -> bool:
     """pynapple objects anywhere under *folder*, ignoring the session's own ``.ethograph/``."""
-    return any(p for p in folder.glob("**/*.npz") if SETTINGS_DIRNAME not in p.parts)
+    return any(p for p in folder.glob("**/*.npz") if SETTINGS_DIRNAME not in p.relative_to(folder).parts)
 
 
 def _resolve_alignment(source_path: str | Path, alignment_path: str | Path | None = None):
@@ -172,6 +172,30 @@ def _trial_ids_from_ep(trials_ep) -> list[int | str]:
     return list(range(1, len(trials_ep) + 1))
 
 
+def _trials_from_ep(trials_ep, trial_ids: list[int | str], alignment) -> SessionTrials | None:
+    """The alignment's trials ``IntervalSet`` as the session's trials; ``None`` when it has none."""
+    if trials_ep is None:
+        return None
+    return SessionTrials.from_intervals(
+        trial_ids, trials_ep.start, trials_ep.end, inferred=bool(alignment.timing_inferred)
+    )
+
+
+def trial_durations(dt: TrialTree) -> dict[int | str, float]:
+    """How far each trial's data runs on its own clock: the last sample of its longest time coord."""
+    durations: dict[int | str, float] = {}
+    for trial, ds in dt.trial_items():
+        ends = [float(ds[c].values[-1]) for c in ds.coords if is_time_dim(c) and ds[c].ndim == 1 and ds[c].size]
+        durations[trial] = max(ends, default=0.0)
+    return durations
+
+
+def tree_loader(dt: TrialTree, catalog: DataCatalog, alignment) -> SessionLoader:
+    """The loader of a ``.nc`` session: its tree placed on the session clock by *alignment*."""
+    trials = SessionTrials.from_alignment(alignment or EmpytAlignment(), dt.trials, trial_durations(dt))
+    return SessionLoader(TrialTreeStore(dt, trials), catalog)
+
+
 def _pynapple_sidecar_alignment(folder: Path) -> Path | None:
     """``.ethograph/alignment.nwb`` beside a pynapple source, or one folder up.
 
@@ -239,10 +263,11 @@ def _load_pynapple_dataset(
     if trials_ep is not None and len(trials_ep) == 0:
         trials_ep = None
 
-    catalog = catalog_from_pynapple(data, source_path=file_path)
-    loader = PynappleLoader(data, catalog)
-
     trial_ids = _trial_ids_from_ep(trials_ep)
+    trials = _trials_from_ep(trials_ep, trial_ids, sio)
+
+    catalog = catalog_from_pynapple(data, source_path=file_path)
+    loader = SessionLoader.for_pynapple(data, catalog, trials)
 
     converter = PynappleLabelConverter(data)
     all_labels_df = converter.resolve_labels(
@@ -282,7 +307,7 @@ def _load_pynapple_dataset(
         labels_file_path=labels_file_path,
         catalog=catalog,
         data_loader=loader,
-        source_collection=_build_source_collection_pynapple(data, trials_ep),
+        source_collection=_build_source_collection_pynapple(data, trials),
         pynapple_data=data,
     )
 
@@ -395,6 +420,7 @@ def _load_trialtree_from(
     labels_file_path = str(tsv_path) if tsv_path.exists() else None
 
     all_labels_df = resolve_labels_tsv(file_path, dt.trials, labels_path=tsv_path if labels_path else None)
+    loader = tree_loader(dt, catalog, sio)
 
     return LoadResult(
         dt=dt,
@@ -405,8 +431,8 @@ def _load_trialtree_from(
         all_labels_df=all_labels_df,
         labels_file_path=labels_file_path,
         catalog=catalog,
-        data_loader=XarrayLoader(dt.itrial(0), catalog),
-        source_collection=_build_source_collection_xarray(dt, nwb_alignment=sio),
+        data_loader=loader,
+        source_collection=_build_source_collection_xarray(dt, loader.trials),
     )
 
 
@@ -518,6 +544,7 @@ def _load_alignment_only(
     if trials_ep is not None and len(trials_ep) == 0:
         trials_ep = None
     trial_ids = _trial_ids_from_ep(trials_ep)
+    trials = _trials_from_ep(trials_ep, trial_ids, sio)
     data: dict = {}
     catalog = catalog_from_pynapple(data, source_path=folder)
     resolved_metadata_df, resolved_metadata_path = load_metadata_df(
@@ -538,8 +565,8 @@ def _load_alignment_only(
         all_labels_df=resolve_labels_tsv(folder, trial_ids, labels_path=tsv_path if labels_path else None),
         labels_file_path=str(tsv_path) if tsv_path.exists() else None,
         catalog=catalog,
-        data_loader=PynappleLoader(data, catalog),
-        source_collection=_build_source_collection_pynapple(data, trials_ep),
+        data_loader=SessionLoader.for_pynapple(data, catalog, trials),
+        source_collection=_build_source_collection_pynapple(data, trials),
         pynapple_data=data,
     )
 
@@ -549,10 +576,7 @@ def _load_alignment_only(
 # ---------------------------------------------------------------------------
 
 
-def _build_source_collection_pynapple(
-    data: dict,
-    trials_ep=None,
-) -> SourceCollection:
+def _build_source_collection_pynapple(data: dict, trials: SessionTrials | None = None) -> SourceCollection:
     """Build SourceCollection from pynapple objects."""
     import pynapple as nap
 
@@ -561,20 +585,15 @@ def _build_source_collection_pynapple(
     sc = SourceCollection()
     for key, obj in data.items():
         if isinstance(obj, (nap.Tsd, nap.TsdFrame, nap.TsdTensor)):
-            sc.add(PynappleSource(key, obj, trials_ep))
+            sc.add(PynappleSource(key, obj))
         elif isinstance(obj, nap.TsGroup):
             # Spikes are not a plotted feature, but they bound the session.
             sc.add(TsGroupSource(key, obj))
-    if trials_ep is not None and len(trials_ep) > 0:
-        sc.set_trials(
-            ids=_trial_ids_from_ep(trials_ep),
-            starts=[float(s) for s in trials_ep.start],
-            stops=[float(e) for e in trials_ep.end],
-        )
+    sc.set_trials(trials)
     return sc
 
 
-def _build_source_collection_xarray(dt: TrialTree, nwb_alignment=None) -> SourceCollection:
+def _build_source_collection_xarray(dt: TrialTree, trials: SessionTrials | None = None) -> SourceCollection:
     """Build SourceCollection from a TrialTree's xarray datasets."""
     from ethograph.io.time_sources import XarrayTrialSource
     from ethograph.utils.xr_utils import get_time_coord
@@ -586,24 +605,7 @@ def _build_source_collection_xarray(dt: TrialTree, nwb_alignment=None) -> Source
         tc = get_time_coord(da)
         if tc is not None:
             sc.add(XarrayTrialSource(var_name, ds, tc.name))
-
-    sio = nwb_alignment if nwb_alignment is not None else EmpytAlignment()
-    try:
-        trial_ids = dt.trials
-        starts, stops = [], []
-        for tid in trial_ids:
-            start = sio.start_time(tid)
-            stop = sio.stop_time(tid)
-            if stop is None:
-                break
-            starts.append(start)
-            stops.append(stop)
-        else:
-            if starts:
-                sc.set_trials(ids=trial_ids, starts=starts, stops=stops)
-    except (AttributeError, ValueError, KeyError):
-        pass
-
+    sc.set_trials(trials)
     return sc
 
 

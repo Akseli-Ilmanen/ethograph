@@ -181,8 +181,8 @@ def changepoint_fired(mask: xr.DataArray, selections: Mapping[str, Any] | None =
     """Where *mask* fires at *selections*: a boolean ``(T,)`` array on the mask's own time axis.
 
     This is the one reading of a changepoint mask the GUI has. The lineplot
-    draws it (``XarrayLoader.select``) and a click snaps to it
-    (``XarrayLoader.get_cp_times``), so what is drawn and what is snapped to
+    draws it (``SessionLoader.select``) and a click snaps to it
+    (``SessionLoader.get_cp_times``), so what is drawn and what is snapped to
     are the same set by construction.
 
     A selection key that is a dim of the mask pins that dim — ``.sel`` where

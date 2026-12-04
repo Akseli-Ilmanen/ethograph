@@ -1,7 +1,7 @@
 """A colour variable must never be able to crash ``select``.
 
 The panel's selections are sanitized against its *feature's* dims only
-(``PanelStateMixin._sanitize_selections``), but ``XarrayLoader.select`` applies
+(``PanelStateMixin._sanitize_selections``), but ``SessionLoader.select`` applies
 the same selections to the saved colour variable — which can carry dims the
 feature doesn't. A multi-value dim the colour var alone has (or one whose
 pinned value the colour var lacks, e.g. restored from a stale
@@ -16,7 +16,7 @@ from __future__ import annotations
 import numpy as np
 import xarray as xr
 
-from ethograph.io.catalog import XarrayLoader
+from ethograph.io.catalog import SessionLoader
 
 N = 10
 
@@ -40,7 +40,7 @@ def test_color_var_with_unpinned_extra_dim_pins_first_value():
     """Feature is 1-D, colour var carries an ``individual`` dim the selections
     never mention: previously AssertionError (3-D block), now the first
     individual is pinned and colour data comes back ``(time, RGB)``."""
-    loader = XarrayLoader(_make_ds())
+    loader = SessionLoader.for_dataset(_make_ds())
     pd = loader.select("speed", {}, color_variable="rgb_state")
     assert pd is not None
     assert pd.color_data is not None
@@ -51,7 +51,7 @@ def test_color_var_with_unpinned_extra_dim_pins_first_value():
 def test_color_var_with_stale_pinned_value_repins():
     """A selection value the colour var's coord lacks (stale layout) used to
     raise KeyError out of ``.sel``; it re-pins to the first value instead."""
-    loader = XarrayLoader(_make_ds())
+    loader = SessionLoader.for_dataset(_make_ds())
     pd = loader.select("speed", {"individual": "gone"}, color_variable="rgb_state")
     assert pd is not None
     assert pd.color_data is not None
@@ -69,7 +69,7 @@ def test_color_var_stale_value_on_single_value_dim_repins():
     name to reach ``.sel`` and raise KeyError.
     """
     ds = _make_ds().sel(individual=["b"])
-    loader = XarrayLoader(ds)
+    loader = SessionLoader.for_dataset(ds)
     pd = loader.select("speed", {"individual": "a"}, color_variable="rgb_state")
     assert pd is not None
     assert pd.color_data is not None
@@ -77,7 +77,7 @@ def test_color_var_stale_value_on_single_value_dim_repins():
 
 
 def test_color_var_valid_pinned_value_is_respected():
-    loader = XarrayLoader(_make_ds())
+    loader = SessionLoader.for_dataset(_make_ds())
     pd = loader.select("speed", {"individual": "b"}, color_variable="rgb_state")
     assert pd is not None
     assert pd.color_data is not None
@@ -86,7 +86,7 @@ def test_color_var_valid_pinned_value_is_respected():
 
 def test_color_var_coordless_extra_dim_pins_index_zero():
     """An extra dim with no coordinate goes through the isel path."""
-    loader = XarrayLoader(_make_ds())
+    loader = SessionLoader.for_dataset(_make_ds())
     pd = loader.select("speed", {}, color_variable="rgb_bare")
     assert pd is not None
     assert pd.color_data is not None

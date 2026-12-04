@@ -5,13 +5,17 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from ethograph.io.catalog import PlotData
 from ethograph.skeleton.mesh import (
     MeshModel,
     fit_pose,
     fit_scale,
+    frame_names,
     landmarks_path,
     load_mesh,
     place_mesh,
+    place_mesh_in_frame,
+    read_frame,
     read_ply,
     similarity_fit,
 )
@@ -209,8 +213,53 @@ def test_weights_and_outlier_are_read_from_the_landmarks_file_and_optional(tmp_p
 
     landmarks_path(ply).write_text(landmarks + "weights: {a: 0.2}\noutlier: 10\n", encoding="utf-8")
     robust = load_mesh(ply)
-    assert (robust.weights, robust.outlier) == ({"a": 0.2}, 10.0)
+    assert (robust.weights, robust.outlier, robust.scale) == ({"a": 0.2}, 10.0, None)
+
+    landmarks_path(ply).write_text(landmarks + "scale: 0.1\n", encoding="utf-8")
+    assert load_mesh(ply).scale == 0.1
 
     landmarks_path(ply).write_text(landmarks + "weights: {nose: 0.2}\n", encoding="utf-8")
     with pytest.raises(ValueError, match="not landmarks"):
         load_mesh(ply)
+
+
+class _FrameStore:
+    """A store with the two frame variables: one ``head`` frame, two samples, columns out of order."""
+
+    def __init__(self, quat: np.ndarray, origin: np.ndarray) -> None:
+        self._quat, self._origin = quat, origin
+
+    def feature_dims(self, feature: str) -> dict[str, list[str]]:
+        other = {"frame_rotation": ("quat", ["w", "x", "y", "z"]), "frame_origin": ("space", ["z", "y", "x"])}
+        if feature not in other:
+            return {}
+        return {"frame": ["head"], other[feature][0]: other[feature][1]}
+
+    def select(self, feature: str, selections: dict[str, str], t0: float | None = None, t1: float | None = None):
+        if selections.get("frame") != "head":
+            return None
+        if feature == "frame_rotation":
+            return PlotData(np.arange(2.0), self._quat[:, [3, 0, 1, 2]], ["w", "x", "y", "z"])
+        return PlotData(np.arange(2.0), self._origin[:, ::-1], ["z", "y", "x"])
+
+
+def test_a_mesh_is_drawn_where_the_data_says_its_frame_is() -> None:
+    """A quarter turn about z, x, y, z, w as scipy writes it: the mesh's x axis ends up along the world's y."""
+    model = _tetra()
+    turn = np.array([0.0, 0.0, np.sin(np.pi / 4), np.cos(np.pi / 4)])
+    quat = np.array([turn, [np.nan] * 4])
+    origin = np.array([[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]])
+    store = _FrameStore(quat, origin)
+
+    assert frame_names(store) == ["head"]
+    track = read_frame(store, "head")
+    assert track is not None
+    np.testing.assert_allclose(track.rotation[0], turn)
+    np.testing.assert_allclose(track.origin[0], [1.0, 2.0, 3.0])
+
+    placed = place_mesh_in_frame(model, track.rotation[0], track.origin[0], scale=2.0)
+    assert placed is not None
+    np.testing.assert_allclose(placed[1], [1.0, 4.0, 3.0], atol=1e-6)  # vertex (1, 0, 0)
+    assert place_mesh_in_frame(model, track.rotation[1], track.origin[1], scale=2.0) is None
+    assert read_frame(store, "body") is None
+    assert frame_names(None) == []

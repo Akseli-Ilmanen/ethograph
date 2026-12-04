@@ -139,7 +139,7 @@ def launch():
     logging.getLogger("ethograph").info("Session log: %s", log_path)
 
     try:
-        from qtpy.QtCore import QLocale
+        from qtpy.QtCore import QLocale, Qt
         from qtpy.QtWidgets import QApplication
     except ImportError as exc:
         _require_gui_extra(exc)
@@ -157,6 +157,10 @@ def launch():
     except ImportError as exc:
         _require_gui_extra(exc)
 
+    # Set before the application exists: pyqtgraph compiles each GL shader once per process,
+    # so a GL canvas in another window (a floating dock, the video grid's offscreen panel)
+    # draws nothing unless every context shares them.
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
     app = QApplication.instance() or QApplication(sys.argv)
     theme.apply_theme(app)
     install_dialog_fitter(app)
