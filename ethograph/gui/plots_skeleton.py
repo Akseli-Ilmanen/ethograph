@@ -1657,9 +1657,9 @@ class SkeletonPlot(IndividualPinMixin, QWidget):
                 if part.face_colors is not None and self.mesh_color_combo.currentData() == MESH_COLOR_FILE:
                     # Vertex colours: in smooth mode pyqtgraph reads face colours as if per vertex.
                     colors = part.vertex_colors * np.array([1.0, 1.0, 1.0, rgba[3]], dtype=np.float32)
-                    item.setMeshData(vertexes=vertices, faces=part.faces, vertexColors=colors)
+                    item.setMeshData(vertices=vertices, faces=part.faces, vertexColors=colors)
                 else:
-                    item.setMeshData(vertexes=vertices, faces=part.faces)
+                    item.setMeshData(vertices=vertices, faces=part.faces)
                     item.setColor(rgba)
             item.setVisible(i < len(placed))
 

@@ -77,6 +77,7 @@ def test_profile_session(gui):
     _load_session(meta)
     _profile(meta)
 
+
 def _reveal(widget) -> None:
     """Bring *widget* to the front of every tab/stack above it."""
     child, parent = widget, widget.parentWidget()

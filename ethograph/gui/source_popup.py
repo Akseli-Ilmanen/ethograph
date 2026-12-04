@@ -166,11 +166,7 @@ class PlotTypePicker(QDialog):
 
     def eventFilter(self, obj, event):
         """Claim ↑/↓ from the application-wide trial-navigation shortcuts."""
-        if (
-            obj is self._list
-            and event.type() == QEvent.ShortcutOverride
-            and event.key() in (Qt.Key_Up, Qt.Key_Down)
-        ):
+        if obj is self._list and event.type() == QEvent.ShortcutOverride and event.key() in (Qt.Key_Up, Qt.Key_Down):
             event.accept()
             return True
         return super().eventFilter(obj, event)
