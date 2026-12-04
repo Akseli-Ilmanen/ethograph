@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import numpy as np
@@ -725,8 +727,7 @@ class TrialsWidget(QWidget):
         enabled = self._edit_checkbox.isChecked()
         current_row = self._current_trial_row() if enabled else None
         trial_col = self._trial_column()
-        self._applying = True
-        try:
+        with self._restyling():
             for row in range(self._table.rowCount()):
                 background = _CURRENT_ROW_COLOR if row == current_row else None
                 for col in range(self._table.columnCount()):
@@ -739,8 +740,25 @@ class TrialsWidget(QWidget):
                     # The trial cell keeps its curation colour.
                     if col != trial_col:
                         item.setData(Qt.BackgroundRole, background)
+
+    @contextmanager
+    def _restyling(self) -> Iterator[None]:
+        """Restyle many cells (flags, colours) as one repaint.
+
+        Every cell write emits ``dataChanged``, and the resize-to-contents
+        header re-measures its columns on each one while the table is
+        visible. Styling changes no cell's size, so the model stays silent
+        and the viewport repaints once.
+        """
+        model = self._table.model()
+        self._applying = True
+        blocked = model.blockSignals(True)
+        try:
+            yield
         finally:
+            model.blockSignals(blocked)
             self._applying = False
+            self._table.viewport().update()
 
     # ------------------------------------------------------------------
     # Curation colouring
@@ -752,14 +770,11 @@ class TrialsWidget(QWidget):
         trial_col = self._trial_column()
         if trial_col is None:
             return
-        self._applying = True
-        try:
+        with self._restyling():
             for row in range(self._table.rowCount()):
                 item = self._table.item(row, trial_col)
                 if item is not None:
                     self._paint_curation(item)
-        finally:
-            self._applying = False
 
     def _trial_column(self) -> int | None:
         cols = list(self._metadata_df.columns)
