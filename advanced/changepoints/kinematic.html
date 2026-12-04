@@ -600,7 +600,7 @@ to redo the clicks.</p>
 Xarray</label><div class="sd-tab-content docutils" id="sd-tab-item-0-content">
 <p>Compute changepoints with
 <a class="reference internal" href="../../api/ethograph.io.dataset.add_changepoints_to_ds.html#ethograph.io.dataset.add_changepoints_to_ds" title="ethograph.io.dataset.add_changepoints_to_ds"><code class="xref py py-func docutils literal notranslate"><span class="pre">add_changepoints_to_ds()</span></code></a>. It runs the detector
-over every non-time dimension through <a class="reference external" href="https://docs.xarray.dev/en/stable/generated/xarray.apply_ufunc.html#xarray.apply_ufunc" title="(in xarray v2026.9.0)"><code class="xref py py-func docutils literal notranslate"><span class="pre">xarray.apply_ufunc()</span></code></a> with
+over every non-time dimension through <a class="reference external" href="https://docs.xarray.dev/en/stable/generated/xarray.apply_ufunc.html#xarray.apply_ufunc" title="(in xarray v2026.12.0)"><code class="xref py py-func docutils literal notranslate"><span class="pre">xarray.apply_ufunc()</span></code></a> with
 <code class="docutils literal notranslate"><span class="pre">vectorize=True</span></code>, so the detector only has to handle a 1-D signal, and it
 stores the result as <code class="docutils literal notranslate"><span class="pre">ds[&quot;{target_feature}_{changepoint_name}&quot;]</span></code> with the
 right attrs:</p>
