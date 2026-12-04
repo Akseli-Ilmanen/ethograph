@@ -744,6 +744,21 @@ Objects with identical column names share a single dropdown in the GUI.</p>
 <span class="n">velocity</span> <span class="o">=</span> <span class="n">nap</span><span class="o">.</span><span class="n">TsdFrame</span><span class="p">(</span><span class="n">t</span><span class="o">=</span><span class="n">time_s</span><span class="p">,</span> <span class="n">d</span><span class="o">=</span><span class="n">vel</span><span class="p">,</span> <span class="n">columns</span><span class="o">=</span><span class="p">[</span><span class="s2">"x"</span><span class="p">,</span> <span class="s2">"y"</span><span class="p">,</span> <span class="s2">"z"</span><span class="p">])</span>
 </pre></div>
 </div>
+<p>A frame with more than one dimension per column says so in its column
+metadata: each metadata key is a dropdown, named and used exactly like the
+dimension of an xarray variable. The keys must tell every column apart
+(numbers with a fraction, such as a firing rate, describe a column and are
+not offered); a frame whose metadata does not is selected by its column names.</p>
+<div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="n">position</span> <span class="o">=</span> <span class="n">nap</span><span class="o">.</span><span class="n">TsdFrame</span><span class="p">(</span>
+    <span class="n">t</span><span class="o">=</span><span class="n">time_s</span><span class="p">,</span>
+    <span class="n">d</span><span class="o">=</span><span class="n">pos</span><span class="p">,</span>  <span class="c1"># shape: (n_time, 4)</span>
+    <span class="n">metadata</span><span class="o">=</span><span class="p">{</span>
+        <span class="s2">"individual"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"bird_0"</span><span class="p">,</span> <span class="s2">"bird_0"</span><span class="p">,</span> <span class="s2">"bird_1"</span><span class="p">,</span> <span class="s2">"bird_1"</span><span class="p">],</span>
+        <span class="s2">"space"</span><span class="p">:</span> <span class="p">[</span><span class="s2">"x"</span><span class="p">,</span> <span class="s2">"y"</span><span class="p">,</span> <span class="s2">"x"</span><span class="p">,</span> <span class="s2">"y"</span><span class="p">],</span>
+    <span class="p">},</span>
+<span class="p">)</span>
+</pre></div>
+</div>
 </div>
 </div>
 </section>

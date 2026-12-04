@@ -464,8 +464,8 @@
 <span class="sig-prename descclassname"><span class="pre">ethograph.features.changepoints.</span></span><span class="sig-name descname"><span class="pre">changepoint_fired</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">mask</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">selections</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/ethograph/features/changepoints.html#changepoint_fired"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#ethograph.features.changepoints.changepoint_fired" title="Link to this definition">#</a></dt>
 <dd><p>Where <em>mask</em> fires at <em>selections</em>: a boolean <code class="docutils literal notranslate"><span class="pre">(T,)</span></code> array on the mask’s own time axis.</p>
 <p>This is the one reading of a changepoint mask the GUI has. The lineplot
-draws it (<code class="docutils literal notranslate"><span class="pre">XarrayLoader.select</span></code>) and a click snaps to it
-(<code class="docutils literal notranslate"><span class="pre">XarrayLoader.get_cp_times</span></code>), so what is drawn and what is snapped to
+draws it (<code class="docutils literal notranslate"><span class="pre">SessionLoader.select</span></code>) and a click snaps to it
+(<code class="docutils literal notranslate"><span class="pre">SessionLoader.get_cp_times</span></code>), so what is drawn and what is snapped to
 are the same set by construction.</p>
 <p>A selection key that is a dim of the mask pins that dim — <code class="docutils literal notranslate"><span class="pre">.sel</span></code> where
 the dim has a coordinate, <code class="docutils literal notranslate"><span class="pre">.isel</span></code> where it does not (the rule of
