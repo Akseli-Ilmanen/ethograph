@@ -68,6 +68,7 @@ _EVENT_TYPE_GLYPH = {
 # branch 0 always renders "full" (main), branch 1 always "top1", branch 2
 # always "top2". This is a hard rule — not user-configurable.
 _BRANCH_POSITION = {0: "main", 1: "top1", 2: "top2"}
+_POSITION_BRANCH = {position: branch for branch, position in _BRANCH_POSITION.items()}
 _BRANCH_POSITION_LABEL = {0: "Full", 1: "Top1", 2: "Top2"}
 
 from ethograph.gui.project import project_dir_of  # noqa: E402
@@ -1595,6 +1596,9 @@ class LabelsWidget(QWidget):
         :meth:`_edit_label` refuse a selection outside the active branch, and
         the clicked class is only adopted for drawing when it is editable.
 
+        Labels of different branches overlap in time, each in its own band, so
+        the click's height picks the branch (:meth:`_click_branch_order`).
+
         A click on a prediction panel selects among that panel's predictions
         instead (:meth:`_check_predictions_click`), so V plays back *that*
         segment; so does a click on a raster row with periods laid under it.
@@ -1615,19 +1619,26 @@ class LabelsWidget(QWidget):
             return hit is not None and self._check_predictions_click(t_clicked, individual, *hit)
         df = self.app_state.label_intervals
         if df is not None and not df.empty:
-            active_ids = self.app_state.active_label_ids
+            # Branches overlap in time, so the time alone does not say which
+            # label was meant: each lookup walks the branches in click order.
+            # Each also falls back to ANY individual: a loaded file may store a
+            # different individual name than the current selection (e.g. a TSV
+            # from another session), and a label the user can see and click must
+            # be selectable — otherwise playback (V) silently fails on it.
+            lookups = [(who, ids) for who in (individual, None) for ids in self._click_branch_order(panel, y)]
 
             # Points take precedence over overlapping state intervals: they're
             # smaller targets, so a near-hit is almost certainly intentional.
             # State intervals are only selected when no point matches.
-            # Each lookup falls back to ANY individual: a loaded file may store a
-            # different individual name than the current selection (e.g. a TSV
-            # from another session), and a label the user can see and click must
-            # be selectable — otherwise playback (V) silently fails on it.
             tolerance_s = self._point_click_tolerance_s()
-            idx = find_point_at(df, t_clicked, individual, tolerance_s, label_ids=active_ids)
-            if idx is None:
-                idx = find_point_at(df, t_clicked, None, tolerance_s, label_ids=active_ids)
+            idx = next(
+                (
+                    hit
+                    for who, ids in lookups
+                    if (hit := find_point_at(df, t_clicked, who, tolerance_s, label_ids=ids)) is not None
+                ),
+                None,
+            )
             if idx is not None:
                 row = df.loc[idx]
                 t = float(row["onset_s"])
@@ -1640,9 +1651,14 @@ class LabelsWidget(QWidget):
                 return True
 
             # No point near the click — fall through to state intervals.
-            idx = find_interval_at(df, t_clicked, individual, label_ids=active_ids)
-            if idx is None:
-                idx = find_interval_at(df, t_clicked, None, label_ids=active_ids)
+            idx = next(
+                (
+                    hit
+                    for who, ids in lookups
+                    if (hit := find_interval_at(df, t_clicked, who, label_ids=ids)) is not None
+                ),
+                None,
+            )
             if idx is not None:
                 onset_s, offset_s, labels = get_interval_bounds(df, idx)
                 self.current_labels = labels
@@ -1653,6 +1669,27 @@ class LabelsWidget(QWidget):
                 return True
 
         return False
+
+    def _click_branch_order(self, panel, y: float | None) -> list[set[int] | None]:
+        """The label-id sets a click is looked up in, first match wins.
+
+        A branch is drawn in its own band, so the band under the cursor names
+        the branch that was clicked. Where that band holds nothing at the
+        clicked time — or the click carries no height — the active branch is
+        the one being worked on, and any other shown branch comes last.
+        """
+        shown = self.app_state.active_label_ids
+        if shown is None:
+            return [None]
+        order: list[set[int] | None] = []
+        if self.plot_container is not None and panel is not None and y is not None:
+            position = self.plot_container.label_position_at(panel, y)
+            if position is not None:
+                branch = _POSITION_BRANCH[position]
+                order.append({lid for lid in shown if self._mappings.get(lid, {}).get("branch", 0) == branch})
+        order.append(shown & self.app_state.editable_label_ids)
+        order.append(shown)
+        return order
 
     def _prediction_rows(self, path: Path | None) -> pd.DataFrame | None:
         """The current trial's rows of the imported prediction file *path*."""

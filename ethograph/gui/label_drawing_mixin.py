@@ -90,6 +90,9 @@ class LabelDrawingMixin:
         "ephys_trace_plot": "ephys",
     }
 
+    #: The top strips of the last draw, which the main band stops short of.
+    _top_positions_present: frozenset = frozenset()
+
     def set_label_mappings(self, mappings: Dict[int, Dict[str, Any]]):
         self.label_mappings = mappings
 
@@ -158,7 +161,10 @@ class LabelDrawingMixin:
 
         # "Full" (main) must not visually cover the top1/top2 strips — reserve
         # their height so the main rectangle stops right below them.
-        top_positions_present = {slot["position"] for slot in (slots or []) if slot["position"] in ("top1", "top2")}
+        top_positions_present = frozenset(
+            slot["position"] for slot in (slots or []) if slot["position"] in ("top1", "top2")
+        )
+        self._top_positions_present = top_positions_present
 
         # Every plot draws the labels of the individual *it* shows: a pinned
         # panel its own, an unpinned one the sidebar's. `subject_filter` is
@@ -302,65 +308,79 @@ class LabelDrawingMixin:
         directly under Top1 so two prediction-like sources can co-exist visibly.
         *automated* draws the outline dotted (see :func:`_boundary_pen`).
         """
-        is_main = position == "main"
-
-        if is_main and mode == LABEL_OVERLAY_MODE_FULL and not top_positions_present:
+        band = self._label_band(plot, position, mode, top_positions_present)
+        if band is None:
             return self._draw_standard_label(plot, start_time, end_time, color_rgb, automated)
+        y0, y1 = band
+        if position == "main":
+            z = Z_INDEX_LABELS
+            alpha = 180 if mode == LABEL_OVERLAY_MODE_FULL else 220
+        else:
+            # Top2 a touch dimmer than Top1 so they're distinguishable when
+            # they show overlapping classes.
+            slot_idx = 0 if position == "top1" else 1
+            alpha = 200 if slot_idx == 0 else 170
+            z = Z_INDEX_PREDICTIONS + slot_idx
+        return self._draw_label_region(plot, start_time, end_time, color_rgb, y0, y1, z, alpha, automated=automated)
+
+    def _label_band(
+        self, plot, position: str, mode: str, top_positions_present: frozenset
+    ) -> tuple[float, float] | None:
+        """The y-extent *position*'s labels occupy on *plot*; ``None`` is the whole height.
+
+        The one definition of where a branch sits: drawing fills it and
+        :meth:`label_position_at` reads a click against it, so what is under
+        the cursor is always what a click selects.
+        """
+        is_main = position == "main"
+        if is_main and mode == LABEL_OVERLAY_MODE_FULL and not top_positions_present:
+            return None
 
         inverted_y = self._is_inverted_y_plot(plot)
         y_lo, y_hi = plot.plot_item.getViewBox().viewRange()[1]
         degenerate = y_hi <= y_lo
+        y_bottom = 0 if degenerate else y_lo
+        y_top = PREDICTION_FALLBACK_Y_TOP if degenerate else y_hi
+        strip_height = PREDICTION_FALLBACK_Y_HEIGHT if degenerate else (y_hi - y_lo) * PREDICTION_LABELS_HEIGHT_RATIO
 
         if is_main and mode == LABEL_OVERLAY_MODE_FULL:
             # Full, but top1/top2 strips are also shown: fill everything
-            # below them instead of the whole plot.
-            strip_height = (
-                PREDICTION_FALLBACK_Y_HEIGHT if degenerate else (y_hi - y_lo) * PREDICTION_LABELS_HEIGHT_RATIO
-            )
+            # below them instead of the whole plot. Top1/Top2 occupy the y_lo
+            # side on inverted plots; leave room there.
             reserved = strip_height * len(top_positions_present)
-            if inverted_y:
-                # Top1/Top2 occupy the y_lo side on inverted plots; leave room there.
-                y_bottom = 0 if degenerate else y_lo
-                y_top = PREDICTION_FALLBACK_Y_TOP if degenerate else y_hi
-                y0, y1 = y_bottom + reserved, y_top
-            else:
-                y_bottom = 0 if degenerate else y_lo
-                y_top = PREDICTION_FALLBACK_Y_TOP if degenerate else y_hi
-                y0, y1 = y_bottom, y_top - reserved
-            return self._draw_label_region(
-                plot, start_time, end_time, color_rgb, y0, y1, Z_INDEX_LABELS, alpha=180, automated=automated
-            )
+            return (y_bottom + reserved, y_top) if inverted_y else (y_bottom, y_top - reserved)
 
         if is_main:
             # Main in "bottom" mode: bottom strip (or top strip when y is inverted)
             height = SPECTROGRAM_FALLBACK_Y_HEIGHT if degenerate else (y_hi - y_lo) * SPECTROGRAM_LABELS_HEIGHT_RATIO
-            if inverted_y:
-                y_top = PREDICTION_FALLBACK_Y_TOP if degenerate else y_hi
-                y0, y1 = y_top - height, y_top
-            else:
-                y_bottom = 0 if degenerate else y_lo
-                y0, y1 = y_bottom, y_bottom + height
-            z, alpha = Z_INDEX_LABELS, 220
-        else:
-            # Top1 / Top2: stacked thin strips at the y_hi side. On heatmaps
-            # (inverted_y) the strips visually appear at the bottom of the
-            # screen, mirroring how the existing main bar already works there.
-            height = PREDICTION_FALLBACK_Y_HEIGHT if degenerate else (y_hi - y_lo) * PREDICTION_LABELS_HEIGHT_RATIO
-            slot_idx = 0 if position == "top1" else 1
-            if inverted_y:
-                y_bottom = 0 if degenerate else y_lo
-                y0 = y_bottom + slot_idx * height
-                y1 = y0 + height
-            else:
-                y_top = PREDICTION_FALLBACK_Y_TOP if degenerate else y_hi
-                y1 = y_top - slot_idx * height
-                y0 = y1 - height
-            # Top2 a touch dimmer than Top1 so they're distinguishable when
-            # they show overlapping classes.
-            alpha = 200 if slot_idx == 0 else 170
-            z = Z_INDEX_PREDICTIONS + slot_idx
+            return (y_top - height, y_top) if inverted_y else (y_bottom, y_bottom + height)
 
-        return self._draw_label_region(plot, start_time, end_time, color_rgb, y0, y1, z, alpha, automated=automated)
+        # Top1 / Top2: stacked thin strips at the y_hi side. On heatmaps
+        # (inverted_y) the strips visually appear at the bottom of the
+        # screen, mirroring how the existing main bar already works there.
+        slot_idx = 0 if position == "top1" else 1
+        if inverted_y:
+            y0 = y_bottom + slot_idx * strip_height
+            return (y0, y0 + strip_height)
+        y1 = y_top - slot_idx * strip_height
+        return (y1 - strip_height, y1)
+
+    def label_position_at(self, plot, y: float) -> str | None:
+        """The position (``"main"`` / ``"top1"`` / ``"top2"``) whose band holds height *y* on *plot*.
+
+        ``None`` where no branch draws: a plot whose type shows no labels, or
+        the part of one that a bottom-strip main band leaves free.
+        """
+        mode = self._label_overlay_mode(plot)
+        if mode == LABEL_OVERLAY_MODE_NONE:
+            return None
+        present = self._top_positions_present
+        # The strips are drawn over the main band, so they are read first.
+        for position in (*sorted(present), "main"):
+            band = self._label_band(plot, position, mode, present)
+            if band is None or band[0] <= y <= band[1]:
+                return position
+        return None
 
     # Every label item is added with ignoreBounds: labels are drawn *from* the
     # y-range, so letting them feed autoscale would move the range they were

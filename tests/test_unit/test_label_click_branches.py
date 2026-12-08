@@ -61,6 +61,7 @@ class _Labels:
     """LabelsWidget's click/selection logic without the Qt widget."""
 
     _check_labels_click = LabelsWidget._check_labels_click
+    _click_branch_order = LabelsWidget._click_branch_order
     _check_predictions_click = LabelsWidget._check_predictions_click
     _prediction_rows = LabelsWidget._prediction_rows
     _is_editable_label = LabelsWidget._is_editable_label
@@ -217,3 +218,48 @@ def test_a_selected_prediction_cannot_be_deleted_or_edited(with_predictions):
     widget._edit_label()
     assert widget.old_labels_pos is None, "edit mode was entered for a prediction"
     assert widget.ready_for_label_click is False
+
+
+# ---------------------------------------------------------------------------
+# Branches overlap in time: a click is resolved by the band under the cursor,
+# then by the active branch — never by which row happens to come first.
+# ---------------------------------------------------------------------------
+
+
+class _Bands:
+    """A plot container whose every click lands in one position's band."""
+
+    def __init__(self, position: str | None):
+        self.position = position
+
+    def label_position_at(self, _plot, _y):
+        return self.position
+
+
+def _overlapping(active_branch: int, position: str | None = None) -> _Labels:
+    """A branch-0 label (row 2) lying under the longer branch-1 label (row 1)."""
+    w = _Labels(_State(active_branch=active_branch, shown={0: True, 1: True}))
+    under = {"onset_s": 3.2, "offset_s": 3.8, "labels": 1, "individual": "bird1", "event_type": "state"}
+    w.app_state.label_intervals = pd.concat([_intervals(), pd.DataFrame([under])], ignore_index=True)
+    w.plot_container = _Bands(position)
+    return w
+
+
+@pytest.mark.parametrize(("active_branch", "row"), [(0, 2), (1, 1)])
+def test_overlapping_branches_resolve_to_the_active_one(active_branch, row):
+    w = _overlapping(active_branch)
+    w._check_labels_click(3.5, "bird1")
+    assert w.current_labels_pos == row
+
+
+@pytest.mark.parametrize(("position", "active_branch", "row"), [("top1", 0, 1), ("main", 1, 2)])
+def test_the_band_under_the_cursor_beats_the_active_branch(position, active_branch, row):
+    w = _overlapping(active_branch, position)
+    w._check_labels_click(3.5, "bird1", panel=object(), y=0.0)
+    assert w.current_labels_pos == row
+
+
+def test_an_empty_band_falls_back_to_what_is_at_that_time():
+    w = _overlapping(active_branch=0, position="top1")
+    w._check_labels_click(1.5, "bird1", panel=object(), y=0.0)
+    assert w.current_labels_pos == 0, "a click above a lone label no longer selects it"

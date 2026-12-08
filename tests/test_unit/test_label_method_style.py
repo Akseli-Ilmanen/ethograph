@@ -122,3 +122,20 @@ class TestRestyle:
         """0 is what tells the caller to fall back to a redraw."""
         _draw(container, plot, [_row(LABELING_AUTOMATED)])
         assert container.restyle_label(draw_key(LABEL_ID, 99.0, "ind0", ""), automated=False) == 0
+
+
+@pytest.mark.parametrize("mode", ["full", "bottom"])
+def test_a_click_inside_a_drawn_band_reads_back_its_position(container, plot, mode):
+    """Drawing and hit-testing share one geometry: the band a branch is drawn
+    in is the band a click is resolved to."""
+    container.app_state = type("_State", (), {"label_overlay_modes": {"lineplot": mode}})()
+    plot.plot_item.getViewBox().setRange(yRange=(0.0, 10.0), padding=0)
+    frame = pd.DataFrame([_row(LABELING_MANUAL, point=False)])
+    positions = ("main", "top1", "top2")
+    container.draw_all_labels([{"df": frame, "label_ids": None, "position": p} for p in positions])
+
+    regions = [item for item in plot.label_items if isinstance(item, pg.PlotDataItem)]
+    assert len(regions) == len(positions)
+    for position, region in zip(positions, regions, strict=True):
+        y0, y1 = region.yData.min(), region.yData.max()
+        assert container.label_position_at(plot, (y0 + y1) / 2) == position
