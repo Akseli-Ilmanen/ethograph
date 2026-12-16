@@ -305,3 +305,32 @@ def test_a_set_without_unit_classes_leaves_the_unit_area_off(moll2025_gui, qtbot
     dialog.scale_combo.setCurrentIndex(dialog.scale_combo.findData(PERCENTILE))
     assert dialog.create_labels() is not None
     assert not meta.ephys_widget.unit_events.isEnabled()
+
+
+def test_a_further_condition_keeps_only_the_periods_where_both_thresholds_hold(moll2025_gui, qtbot):
+    _viewer, meta = moll2025_gui
+    dialog = FeatureLabelsDialog(meta)
+    qtbot.addWidget(dialog)
+    dialog.feature_combo.setCurrentText("speed")
+    dialog._dim_combos["keypoint"].setCurrentIndex(1)
+    dialog.scale_combo.setCurrentIndex(dialog.scale_combo.findData(PERCENTILE))
+    dialog.threshold_spin.setValue(50.0)
+    alone = dialog.create_labels().labels_df
+
+    # The same series again, below its own 75th percentile: the top quarter of the time is cut away.
+    row = dialog.add_condition()
+    row.feature_combo.setCurrentText("speed")
+    row.direction_combo.setCurrentIndex(row.direction_combo.findData("below"))
+    row.scale_combo.setCurrentIndex(row.scale_combo.findData(PERCENTILE))
+    row.threshold_spin.setValue(75.0)
+    assert dialog.name_edit.text().endswith("& speed" + row.condition().describe().removeprefix("speed"))
+    both = dialog.create_labels()
+
+    (name,) = [m["name"] for m in both.mappings.values()]
+    assert " & " in name and name.endswith("<75%")
+    duration = lambda df: float((df["offset_s"] - df["onset_s"]).sum())  # noqa: E731
+    assert 0.0 < duration(both.labels_df) < duration(alone)
+
+    # Removing the row is the plain threshold again.
+    row.remove_requested.emit(row)
+    assert dialog.conditions() == [] and "&" not in dialog.name_edit.text()

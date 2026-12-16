@@ -464,6 +464,30 @@ def test_mesh_colour_choices_round_trip_and_set_the_opacity(panel):
     assert plot._mesh_rgba("a") == pytest.approx((1.0, 0.0, 0.0, 0.5))
 
 
+def test_a_placed_mesh_reaches_pyqtgraph_with_its_vertices(panel):
+    """pyqtgraph spells the keyword ``vertexes``; any other spelling is dropped
+    silently and the item fails on every paint."""
+    from ethograph.skeleton.mesh import MeshModel
+
+    plot, _ = panel
+    stick = MeshModel(
+        "stick",
+        np.array([[0, 0, 0], [1, 0, 0], [0, 1, 0]], dtype=np.float32),
+        np.array([[0, 1, 2]], dtype=np.int32),
+        {"nose": np.zeros(3), "tail": np.array([1.0, 0.0, 0.0])},
+    )
+    plot.configure(view_3d=True)
+    if not plot.is_3d:
+        pytest.skip("no OpenGL in this environment")
+    plot._parts = {"stick": stick}
+    plot.set_time(0.5)
+
+    shown = [item for item in plot._mesh_items if item.visible()]
+    assert shown
+    for item in shown:
+        assert item.opts["meshdata"].vertexes().shape == (3, 3)
+
+
 def test_the_trajectory_draws_the_ticked_keypoints_and_colours_the_highlighted_stretch(panel):
     plot, ds = panel
     plot.configure(view_3d=False)

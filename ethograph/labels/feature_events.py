@@ -27,6 +27,12 @@ still shorter than ``min_duration_s`` is dropped — the comparisons
 :func:`~ethograph.labels.intervals.stitch_intervals` and
 :func:`~ethograph.labels.intervals.purge_short_intervals` make, on arrays.
 
+Several thresholds can be asked together (:class:`Condition`): the periods
+one series is above a value *and* another is below one. Each further
+condition is one series of any feature, compared on its own clock and read at
+the nearest sample of the thresholded feature's; the clean-up then runs on
+what is left.
+
 A threshold is one method; a burst detector is the other
 (:func:`burst_events`). It reads spike trains instead of a feature — events
 too short for a rate to resolve — and gives the same table, one class per
@@ -72,6 +78,13 @@ ZSCORE = "zscore"
 ROBUST_ZSCORE = "robust_zscore"
 PERCENTILE = "percentile"
 SCALES = (RAW, ZSCORE, ROBUST_ZSCORE, PERCENTILE)
+
+#: How several conditions are put together: every one must hold, or any one.
+ALL = "all"
+ANY = "any"
+COMBINES = (ALL, ANY)
+
+_JOIN = {ALL: " & ", ANY: " | "}
 
 _SCALE_SUFFIX = {RAW: "", ZSCORE: "z", ROBUST_ZSCORE: "rz", PERCENTILE: "%"}
 
@@ -157,7 +170,13 @@ def threshold_intervals(
     values = np.asarray(values, dtype=np.float64)
     if time.ndim != 1 or values.shape != time.shape:
         raise ValueError(f"time {time.shape} and values {values.shape} must be the same 1-D shape")
-    passing = rule.passes(values, cut)
+    return mask_intervals(time, rule.passes(values, cut), rule.stitch_gap_s, rule.min_duration_s)
+
+
+def mask_intervals(
+    time: np.ndarray, passing: np.ndarray, stitch_gap_s: float = 0.0, min_duration_s: float = 0.0
+) -> np.ndarray:
+    """The runs of true samples in *passing*, as cleaned-up ``(n, 2)`` onset/offset times on *time*."""
     if not passing.any():
         return np.empty((0, 2), dtype=np.float64)
     edges = np.diff(passing.astype(np.int8), prepend=0, append=0)
@@ -166,7 +185,7 @@ def threshold_intervals(
     intervals = np.column_stack([time[starts], time[stops]])
     # A single passing sample at the very end spans no time at all.
     intervals = intervals[intervals[:, 1] > intervals[:, 0]]
-    return clean_intervals(intervals, rule.stitch_gap_s, rule.min_duration_s)
+    return clean_intervals(intervals, stitch_gap_s, min_duration_s)
 
 
 @dataclass(frozen=True)
@@ -207,6 +226,41 @@ class FeatureQuery:
         return [str(pinned)] * max(1, len(self.values))
 
 
+@dataclass(frozen=True)
+class Condition:
+    """A further threshold the periods are combined with: one series of a feature, every dim pinned.
+
+    Only the rule's side, value and scale are read — the clean-up is the
+    thresholded feature's, done once on the combined periods.
+    """
+
+    query: FeatureQuery
+    rule: ThresholdRule
+
+    def __post_init__(self) -> None:
+        if self.query.dim is not None:
+            raise ValueError(f"A further condition reads one series: pin {self.query.dim!r} of {self.query.feature!r}")
+
+    def describe(self) -> str:
+        """``"position[beakTip,y]<0.5"`` — the condition as it reads in a class or set name."""
+        return series_name(self.query, self.rule)
+
+
+def series_name(query: FeatureQuery, rule: ThresholdRule) -> str:
+    """``"position[beakTip,y]<0.5"`` — a thresholded series, told apart from the feature's others by its pins."""
+    pins = f"[{','.join(query.selections.values())}]" if query.selections else ""
+    return f"{query.feature}{pins}{rule.describe()}"
+
+
+def combined_class_names(
+    query: FeatureQuery, rule: ThresholdRule, also: Sequence[Condition] = (), combine: str = ALL
+) -> list[str]:
+    """:meth:`FeatureQuery.class_names`, a single series' class naming every condition it was combined with."""
+    if query.dim is not None or not also:
+        return query.class_names(rule)
+    return [_JOIN[combine].join([series_name(query, rule), *(condition.describe() for condition in also)])]
+
+
 def event_mappings(names: Sequence[str]) -> dict[int, dict]:
     """The in-memory vocabulary of an events table: class ``i + 1`` is ``names[i]``.
 
@@ -242,19 +296,26 @@ def trial_events(
     label_ids: Sequence[int],
     individuals: Sequence[str],
     cuts: Sequence[float] | None = None,
+    others: np.ndarray | None = None,
+    combine: str = ALL,
 ) -> pd.DataFrame:
     """One trial's events: column ``i`` of *data* is class ``label_ids[i]``, acted by ``individuals[i]``.
 
     *data* is ``(T,)`` or ``(T, D)`` on the trial-relative clock *time*;
     ``cuts[i]`` is column ``i``'s threshold in its own units (the rule's own
-    for every column when not given).
+    for every column when not given). *others* is a ``(T,)`` mask of what
+    the further conditions let through, put together with every column's own
+    as *combine* says before the periods are built.
     """
     columns = np.asarray(data, dtype=np.float64).reshape(len(time), -1)
     if not columns.shape[1] == len(label_ids) == len(individuals):
         raise ValueError(f"{columns.shape[1]} series, {len(label_ids)} classes, {len(individuals)} individuals")
     parts = []
     for i, (label_id, individual) in enumerate(zip(label_ids, individuals)):
-        intervals = threshold_intervals(time, columns[:, i], rule, None if cuts is None else cuts[i])
+        passing = rule.passes(columns[:, i], None if cuts is None else cuts[i])
+        if others is not None:
+            passing = passing & others if combine == ALL else passing | others
+        intervals = mask_intervals(time, passing, rule.stitch_gap_s, rule.min_duration_s)
         if len(intervals):
             parts.append(_event_rows(trial, intervals, label_id, individual))
     if not parts:
@@ -391,11 +452,50 @@ def sample_series(windows: Iterable[TrialWindow], query: FeatureQuery, max_value
     return SeriesSample(mean, std, values)
 
 
+def _scaled_cuts(windows: list[TrialWindow], query: FeatureQuery, rule: ThresholdRule) -> np.ndarray | None:
+    """*rule*'s threshold in each series' own units across *windows*; ``None`` when it already is."""
+    if rule.scale == ZSCORE:
+        return sample_series(windows, query, max_values=0).cuts(rule)
+    if rule.scale in (ROBUST_ZSCORE, PERCENTILE):
+        return sample_series(windows, query).cuts(rule)
+    return None
+
+
+def _mask_at(source_time: np.ndarray, mask: np.ndarray, time: np.ndarray) -> np.ndarray:
+    """*mask* (on *source_time*) read at each of *time*'s samples: the nearest sample's answer."""
+    if len(source_time) == 0:
+        return np.zeros(len(time), dtype=bool)
+    right = np.searchsorted(source_time, time).clip(0, len(source_time) - 1)
+    left = (right - 1).clip(0)
+    nearest = np.where(np.abs(time - source_time[left]) <= np.abs(source_time[right] - time), left, right)
+    return mask[nearest]
+
+
+def _conditions_passing(
+    window: TrialWindow,
+    time: np.ndarray,
+    conditions: Sequence[Condition],
+    cuts: Sequence[np.ndarray | None],
+    combine: str,
+) -> np.ndarray:
+    """Where the further conditions hold in one trial, on *time*; a feature the trial lacks holds nowhere."""
+    masks = []
+    for condition, cut in zip(conditions, cuts, strict=True):
+        mask = np.zeros(len(time), dtype=bool)
+        for _trial, source_time, columns, _ids in _trial_series([window], condition.query):
+            passing = condition.rule.passes(columns[:, 0], None if cut is None else float(cut[0]))
+            mask = _mask_at(source_time, passing, time)
+        masks.append(mask)
+    return np.logical_and.reduce(masks) if combine == ALL else np.logical_or.reduce(masks)
+
+
 def feature_events(
     windows: Iterable[TrialWindow],
     query: FeatureQuery,
     rule: ThresholdRule,
     individual: str,
+    also: Sequence[Condition] = (),
+    combine: str = ALL,
 ) -> pd.DataFrame:
     """Every trial's events for *query*, as one table in trial then onset order.
 
@@ -403,27 +503,33 @@ def feature_events(
     series' mean and spread (or a sample of its values, for a percentile)
     across all of them, once for the periods. Scaling trial by trial would
     find "active" periods in a trial where the series does nothing.
+
+    *also* are further conditions every series of *query* is combined with:
+    a period is where all of them hold with it (:data:`ALL`), or where any
+    does (:data:`ANY`). Each is scaled on its own, like the rule.
     """
+    if combine not in COMBINES:
+        raise ValueError(f"combine must be one of {COMBINES}, got {combine!r}")
     windows = list(windows)
     individuals = query.individuals(individual)
-    cuts = None
-    if rule.scale == ZSCORE:
-        cuts = sample_series(windows, query, max_values=0).cuts(rule)
-    elif rule.scale in (ROBUST_ZSCORE, PERCENTILE):
-        cuts = sample_series(windows, query).cuts(rule)
+    cuts = _scaled_cuts(windows, query, rule)
+    also_cuts = [_scaled_cuts(windows, condition.query, condition.rule) for condition in also]
     parts = []
-    for trial, time, columns, label_ids in _trial_series(windows, query):
-        events = trial_events(
-            trial,
-            time,
-            columns,
-            rule,
-            label_ids,
-            [individuals[label_id - 1] for label_id in label_ids],
-            None if cuts is None else [cuts[label_id - 1] for label_id in label_ids],
-        )
-        if not events.empty:
-            parts.append(events)
+    for window in windows:
+        for trial, time, columns, label_ids in _trial_series([window], query):
+            events = trial_events(
+                trial,
+                time,
+                columns,
+                rule,
+                label_ids,
+                [individuals[label_id - 1] for label_id in label_ids],
+                None if cuts is None else [cuts[label_id - 1] for label_id in label_ids],
+                _conditions_passing(window, time, also, also_cuts, combine) if also else None,
+                combine,
+            )
+            if not events.empty:
+                parts.append(events)
     if not parts:
         return empty_events()
     out = pd.concat(parts, ignore_index=True)

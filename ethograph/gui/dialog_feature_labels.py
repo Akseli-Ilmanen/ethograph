@@ -16,6 +16,10 @@ found in every trial the trials table shows, short blips cleaned up on the
 way (gaps stitched, short periods dropped), by
 :mod:`ethograph.labels.feature_events`.
 
+**Also require** adds further thresholds on single series of any feature —
+the periods the first is above its value *and* (or *or*) another is below
+its own.
+
 The result is a **read-only label source**, never the working labels: it
 joins ``app_state.prediction_sets`` with a panel of its own (one row per
 class, since classes may overlap in time) and becomes what label navigation
@@ -33,11 +37,12 @@ share of them pass.
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
 import pyqtgraph as pg
-from qtpy.QtCore import Qt
+from qtpy.QtCore import Qt, Signal
 from qtpy.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -51,6 +56,7 @@ from qtpy.QtWidgets import (
     QLineEdit,
     QPushButton,
     QSpinBox,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -68,17 +74,21 @@ from ethograph.io.catalog import INDIVIDUAL_DIMS
 from ethograph.io.query import SPACE_DIM
 from ethograph.labels.feature_events import (
     ABOVE,
+    ALL,
+    ANY,
     BELOW,
     PERCENTILE,
     RAW,
     ROBUST_ZSCORE,
     ZSCORE,
     BurstRule,
+    Condition,
     FeatureQuery,
     SeriesSample,
     ThresholdRule,
     burst_events,
     classes_along,
+    combined_class_names,
     event_mappings,
     feature_events,
     sample_series,
@@ -124,12 +134,34 @@ _HISTOGRAM_BINS = 80
 _NAME_FORBIDDEN = str.maketrans({"/": "_", "\\": "_"})
 
 
-def default_set_name(query: FeatureQuery, rule: ThresholdRule) -> str:
+#: How several conditions are put together: key → (combo text, the word between them in a name).
+_COMBINES: dict[str, tuple[str, str]] = {
+    ALL: ("All of them hold (and)", "&"),
+    ANY: ("Any of them holds (or)", "|"),
+}
+
+
+def apply_scale(spin: QDoubleSpinBox, scale: str) -> None:
+    """Make *spin* read a threshold on *scale*: its range, its suffix and the value it opens at."""
+    _text, suffix, default = _SCALES[scale]
+    spin.blockSignals(True)
+    spin.setRange(*((0.0, 100.0) if scale == PERCENTILE else (-_THRESHOLD_LIMIT, _THRESHOLD_LIMIT)))
+    spin.setSuffix(suffix)
+    if default is not None:
+        spin.setValue(default)
+    spin.blockSignals(False)
+
+
+def default_set_name(
+    query: FeatureQuery, rule: ThresholdRule, also: Sequence[Condition] = (), combine: str = ALL
+) -> str:
     """``"speed >20"`` / ``"firing_rate >20 (per unit)"`` — what the set is called until renamed."""
     pinned = ", ".join(f"{dim}={value}" for dim, value in query.selections.items())
     name = f"{query.feature} {rule.describe()}"
     if pinned:
         name += f" [{pinned}]"
+    for condition in also:
+        name += f" {_COMBINES[combine][1]} {condition.describe()}"
     if query.dim is not None:
         name += f" (per {query.dim})"
     return name.translate(_NAME_FORBIDDEN)
@@ -172,9 +204,18 @@ def trial_windows(meta, feature: str, trials: list | None = None, *, neural: boo
 
 
 def create_feature_labels(
-    meta, query: FeatureQuery, rule: ThresholdRule, name: str, *, neural: bool = False
+    meta,
+    query: FeatureQuery,
+    rule: ThresholdRule,
+    name: str,
+    *,
+    neural: bool = False,
+    also: Sequence[Condition] = (),
+    combine: str = ALL,
 ) -> PredictionSet | None:
     """Find *query*'s periods in every visible trial and load them as a read-only label source.
+
+    *also* are further conditions the periods are combined with (all of them, or any: *combine*).
 
     Returns the set, or ``None`` (with the reason notified) when the feature
     never passes the threshold or cannot be read as asked.
@@ -183,16 +224,25 @@ def create_feature_labels(
     individual = app_state.selected_individual() or "default"
     QApplication.setOverrideCursor(Qt.WaitCursor)
     try:
-        events = feature_events(trial_windows(meta, query.feature, neural=neural), query, rule, individual)
+        events = feature_events(
+            trial_windows(meta, query.feature, neural=neural), query, rule, individual, also, combine
+        )
     except ValueError as e:
         notify(str(e), severity="warning")
         return None
     finally:
         QApplication.restoreOverrideCursor()
     if events.empty:
-        notify(f"{query.feature} is never {rule.direction} {rule.threshold:g} in the trials shown.", severity="warning")
+        what = (
+            "The conditions never hold together"
+            if also and combine == ALL
+            else "None of the conditions ever holds"
+            if also
+            else f"{query.feature} is never {rule.direction} {rule.threshold:g}"
+        )
+        notify(f"{what} in the trials shown.", severity="warning")
         return None
-    return _load_events(meta, events, query.class_names(rule), name)
+    return _load_events(meta, events, combined_class_names(query, rule, also, combine), name)
 
 
 def create_burst_labels(meta, units: list[str], rule: BurstRule, name: str) -> PredictionSet | None:
@@ -249,6 +299,79 @@ def _load_events(meta, events, class_names: list[str], name: str) -> PredictionS
     return prediction_set
 
 
+class ConditionRow(QWidget):
+    """One further threshold: a single series of a feature (every dim pinned), a side, a value and its scale."""
+
+    changed = Signal()
+    remove_requested = Signal(object)
+
+    def __init__(self, loader, features: list[str], parent=None):
+        super().__init__(parent)
+        self.loader = loader
+        #: dim → its combo, rebuilt whenever another feature is picked.
+        self._dim_combos: dict[str, QComboBox] = {}
+        row = QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.feature_combo = QComboBox()
+        self.feature_combo.addItems(features)
+        self.feature_combo.currentIndexChanged.connect(self._on_feature_changed)
+        row.addWidget(self.feature_combo, stretch=1)
+        self._dims_row = QHBoxLayout()
+        row.addLayout(self._dims_row)
+        self.direction_combo = QComboBox()
+        self.direction_combo.addItem("above", ABOVE)
+        self.direction_combo.addItem("below", BELOW)
+        self.direction_combo.currentIndexChanged.connect(self.changed)
+        row.addWidget(self.direction_combo)
+        self.threshold_spin = QDoubleSpinBox()
+        self.threshold_spin.setRange(-_THRESHOLD_LIMIT, _THRESHOLD_LIMIT)
+        self.threshold_spin.setDecimals(4)
+        self.threshold_spin.valueChanged.connect(self.changed)
+        row.addWidget(self.threshold_spin)
+        self.scale_combo = QComboBox()
+        for key, (text, _suffix, _default) in _SCALES.items():
+            self.scale_combo.addItem(text.split(" (")[0], key)
+        self.scale_combo.setToolTip("What this threshold is measured in — its own scale, whatever the first one's is.")
+        self.scale_combo.currentIndexChanged.connect(self._on_scale_changed)
+        row.addWidget(self.scale_combo)
+        remove_btn = QToolButton()
+        remove_btn.setText("×")
+        remove_btn.setToolTip("Remove this condition")
+        remove_btn.clicked.connect(lambda: self.remove_requested.emit(self))
+        row.addWidget(remove_btn)
+        self._on_feature_changed()
+
+    def _on_feature_changed(self, *_args) -> None:
+        """One combo per dim of the picked feature, each pinned to a value."""
+        for combo in self._dim_combos.values():
+            self._dims_row.removeWidget(combo)
+            combo.deleteLater()
+        self._dim_combos = {}
+        for dim, values in (self.loader.feature_dims(self.feature_combo.currentText()) or {}).items():
+            combo = QComboBox()
+            for value in values:
+                combo.addItem(str(value), str(value))
+            combo.setToolTip(f"The value of {dim} this condition reads.")
+            combo.currentIndexChanged.connect(self.changed)
+            self._dims_row.addWidget(combo)
+            self._dim_combos[dim] = combo
+        self.changed.emit()
+
+    def _on_scale_changed(self, *_args) -> None:
+        apply_scale(self.threshold_spin, self.scale_combo.currentData())
+        self.changed.emit()
+
+    def condition(self) -> Condition:
+        """What the row selects."""
+        selections = {dim: combo.currentData() for dim, combo in self._dim_combos.items()}
+        rule = ThresholdRule(
+            threshold=self.threshold_spin.value(),
+            direction=self.direction_combo.currentData(),
+            scale=self.scale_combo.currentData(),
+        )
+        return Condition(FeatureQuery(self.feature_combo.currentText(), selections), rule)
+
+
 class FeatureLabelsDialog(QDialog):
     """A threshold on a feature — or, for the units, on a rate or a burst detector — → a read-only label source.
 
@@ -270,6 +393,8 @@ class FeatureLabelsDialog(QDialog):
         self._name_edited = False
         #: parameter → its input, rebuilt whenever another burst detector is picked.
         self._burst_inputs: dict[str, QCheckBox | QSpinBox | QDoubleSpinBox] = {}
+        #: The further conditions, in the order they were added.
+        self._condition_rows: list[ConditionRow] = []
         #: The values last read for the distribution, and the query they answer.
         self._sample: SeriesSample | None = None
         self._sample_query: FeatureQuery | None = None
@@ -371,6 +496,8 @@ class FeatureLabelsDialog(QDialog):
         self.range_label.setStyleSheet("color: grey; font-size: 10px;")
         rule_form.addRow("", self.range_label)
         lay.addWidget(rule_group)
+        self.conditions_group = self._build_conditions_group()
+        lay.addWidget(self.conditions_group)
         self.distribution_group = self._build_distribution_group()
         lay.addWidget(self.distribution_group)
 
@@ -431,6 +558,66 @@ class FeatureLabelsDialog(QDialog):
         close_btn.clicked.connect(self.close)
         buttons.addWidget(close_btn)
         lay.addLayout(buttons)
+
+    def _build_conditions_group(self) -> QGroupBox:
+        """Further thresholds on other series, combined with the one above; the session's features only."""
+        group = QGroupBox("Also require")
+        group.setVisible(not self.neural)
+        lay = QVBoxLayout(group)
+        self._conditions_layout = QVBoxLayout()
+        lay.addLayout(self._conditions_layout)
+        row = QHBoxLayout()
+        self.add_condition_btn = QPushButton("+ Add a condition")
+        self.add_condition_btn.setAutoDefault(False)
+        self.add_condition_btn.setToolTip(
+            "A threshold on another series — another feature, or another keypoint or axis of this one —\n"
+            "combined with the one above: x above a value and y below another.\n"
+            "Compared sample by sample; gaps are stitched and short periods dropped afterwards."
+        )
+        self.add_condition_btn.clicked.connect(lambda: self.add_condition())
+        row.addWidget(self.add_condition_btn)
+        self.combine_combo = QComboBox()
+        for key, (text, _word) in _COMBINES.items():
+            self.combine_combo.addItem(text, key)
+        self.combine_combo.currentIndexChanged.connect(self._sync_name)
+        self.combine_combo.setVisible(False)
+        row.addWidget(self.combine_combo, stretch=1)
+        row.addStretch(1)
+        lay.addLayout(row)
+        self.conditions_note = QLabel("The distribution below shows the first threshold alone.")
+        self.conditions_note.setStyleSheet("color: grey; font-size: 10px;")
+        self.conditions_note.setVisible(False)
+        lay.addWidget(self.conditions_note)
+        return group
+
+    def add_condition(self) -> ConditionRow:
+        """A further threshold, opening on the first feature; the row is returned to be filled in."""
+        features = [self.feature_combo.itemText(i) for i in range(self.feature_combo.count())]
+        row = ConditionRow(self.loader, features)
+        row.changed.connect(self._sync_name)
+        row.remove_requested.connect(self._remove_condition)
+        self._conditions_layout.addWidget(row)
+        self._condition_rows.append(row)
+        self._on_conditions_changed()
+        return row
+
+    def _remove_condition(self, row: ConditionRow) -> None:
+        self._condition_rows.remove(row)
+        self._conditions_layout.removeWidget(row)
+        row.deleteLater()
+        self._on_conditions_changed()
+
+    def _on_conditions_changed(self) -> None:
+        self.combine_combo.setVisible(bool(self._condition_rows))
+        self.conditions_note.setVisible(bool(self._condition_rows))
+        self._sync_name()
+
+    def conditions(self) -> list[Condition]:
+        """The further conditions the form adds, in order."""
+        return [row.condition() for row in self._condition_rows]
+
+    def combine(self) -> str:
+        return self.combine_combo.currentData()
 
     def _build_burst_group(self) -> QGroupBox:
         """The units to read; the picked detector's parameters are added below them."""
@@ -711,14 +898,7 @@ class FeatureLabelsDialog(QDialog):
 
     def _on_scale_changed(self, *_args) -> None:
         """Another scale: the number means something else, and the distribution is redrawn on it."""
-        _text, suffix, default = _SCALES[self.scale()]
-        limit = (0.0, 100.0) if self.scale() == PERCENTILE else (-_THRESHOLD_LIMIT, _THRESHOLD_LIMIT)
-        self.threshold_spin.blockSignals(True)
-        self.threshold_spin.setRange(*limit)
-        self.threshold_spin.setSuffix(suffix)
-        if default is not None:
-            self.threshold_spin.setValue(default)
-        self.threshold_spin.blockSignals(False)
+        apply_scale(self.threshold_spin, self.scale())
         self._draw_distribution()
         self._sync_name()
 
@@ -764,7 +944,7 @@ class FeatureLabelsDialog(QDialog):
         if self.method() != THRESHOLD:
             self.name_edit.setText(default_burst_name(self.burst_rule(), self.unit_combo.currentData()))
         elif self.feature_combo.count():
-            self.name_edit.setText(default_set_name(self.query(), self.rule()))
+            self.name_edit.setText(default_set_name(self.query(), self.rule(), self.conditions(), self.combine()))
 
     # ------------------------------------------------------------------
     # Create
@@ -782,6 +962,6 @@ class FeatureLabelsDialog(QDialog):
         if not self.feature_combo.count():
             notify("This session has no features to read.", severity="warning")
             return None
-        query, rule = self.query(), self.rule()
-        name = self.name_edit.text().strip() or default_set_name(query, rule)
-        return create_feature_labels(self.meta, query, rule, name, neural=self.neural)
+        query, rule, also, combine = self.query(), self.rule(), self.conditions(), self.combine()
+        name = self.name_edit.text().strip() or default_set_name(query, rule, also, combine)
+        return create_feature_labels(self.meta, query, rule, name, neural=self.neural, also=also, combine=combine)

@@ -7,6 +7,8 @@ import pynapple as nap
 import pytest
 
 from ethograph.labels.feature_events import (
+    ALL,
+    ANY,
     BELOW,
     BURST_DETECTORS,
     MAX_INTERVAL,
@@ -14,12 +16,14 @@ from ethograph.labels.feature_events import (
     POISSON_SURPRISE,
     ZSCORE,
     BurstRule,
+    Condition,
     FeatureQuery,
     ThresholdRule,
     burst_events,
     burst_parameters,
     classes_along,
     clean_intervals,
+    combined_class_names,
     event_mappings,
     feature_events,
     sample_series,
@@ -251,3 +255,27 @@ def test_a_detector_estimates_from_the_whole_session_not_the_trials_read():
     assert set(events["trial"]) == {"a"}, "estimated over the session, the 20 Hz stretch is a burst"
     alone = nap.Ts(t=in_trial, time_support=nap.IntervalSet(100.0, 110.0))
     assert len(BurstRule(POISSON_SURPRISE).detect(alone)) == 0, "estimated over the trial, it is not"
+
+
+def test_further_conditions_narrow_or_widen_the_periods_of_the_thresholded_series():
+    """Unit 0 is active over 0.1–0.6 s and unit 7 over 0.3–0.8 s."""
+    query, rule = FeatureQuery("rate", {"unit": "0"}), ThresholdRule(20.0)
+    other_high = Condition(FeatureQuery("rate", {"unit": "7"}), ThresholdRule(20.0))
+    other_low = Condition(FeatureQuery("rate", {"unit": "7"}), ThresholdRule(20.0, BELOW))
+
+    def periods(also, combine=ALL):
+        events = feature_events(_windows(), query, rule, "crow", also, combine)
+        return events[["onset_s", "offset_s"]].to_numpy()
+
+    assert np.allclose(periods([other_high]), [[0.3, 0.6]])
+    assert np.allclose(periods([other_low]), [[0.1, 0.3]])
+    assert np.allclose(periods([other_high], ANY), [[0.1, 0.8]])
+    assert len(periods([other_high, other_low])) == 0
+    assert combined_class_names(query, rule, [other_low]) == ["rate[0]>20 & rate[7]<20"]
+
+    # Every unit read value by value is combined with the same condition.
+    per_unit = feature_events(_windows(), FeatureQuery("rate", {}, "unit", ("0", "7")), rule, "crow", [other_high])
+    assert np.allclose(per_unit[["labels", "onset_s", "offset_s"]].to_numpy(), [[1, 0.3, 0.6], [2, 0.3, 0.8]])
+
+    with pytest.raises(ValueError, match="pin 'unit'"):
+        Condition(FeatureQuery("rate", {}, "unit", ("0", "7")), rule)
