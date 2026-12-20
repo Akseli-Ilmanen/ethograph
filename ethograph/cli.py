@@ -118,8 +118,32 @@ class _ConsoleFormatter(logging.Formatter):
             record.name = original
 
 
-def launch():
-    """Launch the ethograph GUI."""
+#: Held here so the application outlives the call that made it: Qt deletes one nothing refers to.
+_app = None
+
+
+def _application():
+    """The process's one QApplication, created with the attributes the GUI needs."""
+    try:
+        from qtpy.QtCore import Qt
+        from qtpy.QtWidgets import QApplication
+    except ImportError as exc:
+        _require_gui_extra(exc)
+
+    global _app
+    existing = QApplication.instance()
+    if existing is not None:
+        return existing
+    # Set before the application exists: pyqtgraph compiles each GL shader once per process,
+    # so a GL canvas in another window (a floating dock, the video grid's offscreen panel)
+    # draws nothing unless every context shares them.
+    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
+    _app = QApplication(sys.argv)
+    return _app
+
+
+def launch(request=None):
+    """Launch the ethograph GUI, on the session *request* names when there is one."""
     from ethograph.utils.logging import start_session_log
 
     log_path = start_session_log("gui")
@@ -139,8 +163,7 @@ def launch():
     logging.getLogger("ethograph").info("Session log: %s", log_path)
 
     try:
-        from qtpy.QtCore import QLocale, Qt
-        from qtpy.QtWidgets import QApplication
+        from qtpy.QtCore import QLocale
     except ImportError as exc:
         _require_gui_extra(exc)
 
@@ -157,11 +180,7 @@ def launch():
     except ImportError as exc:
         _require_gui_extra(exc)
 
-    # Set before the application exists: pyqtgraph compiles each GL shader once per process,
-    # so a GL canvas in another window (a floating dock, the video grid's offscreen panel)
-    # draws nothing unless every context shares them.
-    QApplication.setAttribute(Qt.ApplicationAttribute.AA_ShareOpenGLContexts)
-    app = QApplication.instance() or QApplication(sys.argv)
+    app = _application()
     theme.apply_theme(app)
     install_dialog_fitter(app)
 
@@ -169,8 +188,20 @@ def launch():
     meta_widget = MetaWidget(shell)
     shell.attach_meta_widget(meta_widget)
 
+    # This window takes later `ethograph open` requests and ethograph:// links,
+    # unless another window already does.
+    from ethograph.gui.session_open import SessionOpener
+    from ethograph.gui.single_instance import InstanceServer
+
+    server = InstanceServer(parent=shell)
+    opener = SessionOpener(meta_widget, shell, server if server.listen() else None)
+    if request is not None:
+        opener.handle(request)
+
     # Start dialog first; the main window only appears after the user picks
     # something to load (or skips). Closing the dialog exits without a GUI.
+    # A session that was asked for and loaded skips it; one that failed to
+    # load has shown why, and the start page is where to go from there.
     from ethograph.gui.cover_page import show_cover_page
 
     if not show_cover_page(shell):
@@ -191,20 +222,113 @@ def launch():
     app.exec()
 
 
+def open_session(argv: list[str]) -> None:
+    """``ethograph open``: hand the request to the window already open, else open one on it."""
+    from ethograph.open_request import OpenRequestError, parse_open_args
+
+    try:
+        request = parse_open_args(argv)
+    except OpenRequestError as exc:
+        _fail_open(str(exc))
+    _open(request)
+
+
+def open_unit(argv: list[str]) -> None:
+    """``ethograph unit <code>``: a registered session id and a unit number in one code."""
+    from ethograph.open_request import OpenRequestError, parse_open_args
+    from ethograph.session_registry import resolve_unit_code
+
+    if not argv:
+        sys.exit("usage: ethograph unit <session id + unit number> [--trial ID] [--time S]")
+    try:
+        session, unit = resolve_unit_code(argv[0])
+        request = parse_open_args([session, "--unit", unit, *argv[1:]])
+    except OpenRequestError as exc:
+        _fail_open(str(exc))
+    _open(request)
+
+
+def register_sessions(argv: list[str]) -> int:
+    """``ethograph register-sessions <session.json>...``: make sessions reachable by ``ethograph unit``."""
+    from ethograph.io.session_file import SessionFileError
+    from ethograph.session_registry import register_sessions as register
+    from ethograph.session_registry import registry_path
+
+    if not argv:
+        print("usage: ethograph register-sessions <session.json> [<session.json> ...]")
+        return 1
+    try:
+        added = register(list(argv))
+    except SessionFileError as exc:
+        print(f"ethograph register-sessions: {exc}")
+        return 1
+    for session_id, path in added.items():
+        print(f"  {session_id}  {path}")
+    print(f"{len(added)} session(s) registered in {registry_path()}")
+    return 0
+
+
+def _open(request) -> None:
+    _fix_wayland_opengl()
+    _ensure_qt_plugins()
+    _application()
+    try:
+        from ethograph.gui.single_instance import send_to_running
+    except ImportError as exc:
+        _require_gui_extra(exc)
+
+    if send_to_running(request):
+        return
+    launch(request)
+
+
+def _fail_open(message: str) -> None:
+    """Refuse an ``ethograph open`` request. A link has no console to print to, so it gets a dialog."""
+    if sys.stderr is None or not sys.stderr.isatty():
+        try:
+            from qtpy.QtWidgets import QMessageBox
+        except ImportError:
+            sys.exit(f"ethograph open: {message}")
+        _application()
+        QMessageBox.warning(None, "ethograph: cannot open", message)
+    sys.exit(f"ethograph open: {message}")
+
+
+COMMANDS = {
+    "launch": "Launch the ethograph GUI",
+    "open": "Open a session file or an ethograph:// link (in the window already open, if any)",
+    "unit": "Open a unit by one code: a registered session id followed by the unit number",
+    "register-sessions": "Register session files under their id, for `ethograph unit`",
+    "register-links": "Make ethograph:// links start ethograph (per user)",
+    "unregister-links": "Undo register-links",
+    "shortcut": "Install desktop/Start Menu shortcut",
+    "check": "Check for missing Linux system libraries",
+}
+
+
 def main():
     """Main CLI entry point."""
     if len(sys.argv) < 2:
         print("Usage: ethograph <command>")
         print("Commands:")
-        print("  launch    Launch the ethograph GUI")
-        print("  shortcut  Install desktop/Start Menu shortcut")
-        print("  check     Check for missing Linux system libraries")
+        for name, text in COMMANDS.items():
+            print(f"  {name:<18} {text}")
         sys.exit(1)
 
     command = sys.argv[1]
 
     if command == "launch":
         launch()
+    elif command == "open":
+        open_session(sys.argv[2:])
+    elif command == "unit":
+        open_unit(sys.argv[2:])
+    elif command == "register-sessions":
+        sys.exit(register_sessions(sys.argv[2:]))
+    elif command in ("register-links", "unregister-links"):
+        from ethograph import link_registration
+
+        sys.exit(getattr(link_registration, command.replace("-", "_"))())
     elif command == "shortcut":
         from ethograph.shortcuts import install_shortcut
 
@@ -215,7 +339,7 @@ def main():
         sys.exit(run_check())
     else:
         print(f"Unknown command: {command}")
-        print("Available commands: launch, shortcut, check")
+        print(f"Available commands: {', '.join(COMMANDS)}")
         sys.exit(1)
 
 

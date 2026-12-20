@@ -490,6 +490,34 @@ class NavigationWidget(QWidget):
         if tb:
             self._center_and_maybe_play(tb.start_s, tb.end_s)
 
+    def navigate_to_trial_time(self, trial_id, t_rel: float):
+        """Make *trial_id* current (when it is not already) and put the time cursor at *t_rel* in it.
+
+        The plots end up centred on that time, as wide as they were before the
+        jump: what the user was looking at keeps its scale and lands mid-screen.
+        """
+        if not self.app_state.ready or not self.app_state.trials:
+            return
+        width = None
+        if self.plot_container is not None:
+            x0, x1 = self.plot_container.get_current_xlim()
+            width = x1 - x0
+        if str(trial_id) != str(getattr(self.app_state, "trials_sel", None)):
+            self.navigate_to_trial(trial_id)
+        time_s = self.app_state.to_display(self.app_state.trials_sel, t_rel)
+        self._seek_to_time(time_s)
+        master = self._xlink_master()
+        if master is not None and width is not None and width > 0:
+            master.vb.setXRange(time_s - width / 2.0, time_s + width / 2.0, padding=0)
+
+    def _xlink_master(self):
+        """The plot whose x-range every other panel follows, if any panel is up."""
+        if self.plot_container is None:
+            return None
+        return getattr(self.plot_container, "_xlink_master", None) or getattr(
+            self.plot_container, "_feature_plot", None
+        )
+
     def next_trial(self):
         self._navigate(1)
 
@@ -1154,9 +1182,7 @@ class NavigationWidget(QWidget):
         self.plot_container.update_time_marker_by_time(time_s)
         visible = TimeRange(*self.plot_container.get_current_xlim())
         if not visible.contains(time_s):
-            master = getattr(self.plot_container, "_xlink_master", None) or getattr(
-                self.plot_container, "_feature_plot", None
-            )
+            master = self._xlink_master()
             if master is not None:
                 half = self.app_state.view_span / 2.0
                 master.vb.setXRange(time_s - half, time_s + half, padding=0)

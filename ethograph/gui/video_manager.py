@@ -16,7 +16,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import av
-from qtpy.QtCore import QEvent, Qt, QTimer, Signal
+from qtpy.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from qtpy.QtWidgets import QSplitter, QVBoxLayout, QWidget
 
 from ethograph.io.time_model import trial_frame_window
@@ -33,6 +33,9 @@ from .video_sync import VideoSync
 
 #: Share of the window height the camera grid takes (the plots keep the rest).
 CAMERA_GRID_HEIGHT_RATIO = 0.6
+#: The share of the window's height one row of cameras takes when the dataset brought no layout.
+CAMERA_ROW_HEIGHT_RATIO = 0.5
+#: How often, and how many times, the default row height waits for the window to be shown.
 
 
 def camera_grid_shape(n_views: int) -> tuple[int, int]:
@@ -82,6 +85,25 @@ def proxy_cache_dir(video_path: str | None = None) -> Path:
     *video_path* argument is accepted for call-site compatibility but ignored.
     """
     return cache_dir("proxies")
+
+
+class _OnFirstShow(QObject):
+    """Runs *callback* once, just after *window* is first shown; gone with the window if it never is."""
+
+    def __init__(self, window: QWidget, callback):
+        super().__init__(window)
+        self._callback = callback
+        window.installEventFilter(self)
+
+    def eventFilter(self, watched, event) -> bool:
+        if event.type() == QEvent.Type.Show:
+            watched.removeEventFilter(self)
+            QTimer.singleShot(0, self._run)
+        return False
+
+    def _run(self) -> None:
+        self._callback()
+        self.deleteLater()
 
 
 class VideoArea(QWidget):
@@ -175,14 +197,34 @@ class VideoArea(QWidget):
         docks += [dock for view in self._extras.values() if (dock := getattr(view, "dock_widget", None)) is not None]
         return [d for d in docks if not d.isFloating()]
 
+    def _size_row(self, docks: list) -> None:
+        """Give a single row of cameras its default height: half the window.
+
+        A session can load before the window is shown (the start page, a
+        link), and Qt drops a dock resize on a hidden window, so a hidden
+        window is sized when it is first shown.
+        """
+        shell = self.shell
+        if not shell.isVisible():
+            _OnFirstShow(shell, lambda: self._size_row(docks))
+            return
+        live = [dock for dock in docks if dock in self.camera_docks()]
+        height = max(MEDIA_VIEW_MIN_HEIGHT, int(shell.height() * CAMERA_ROW_HEIGHT_RATIO))
+        if live:
+            shell.resizeDocks(live, [height] * len(live), Qt.Vertical)
+
     def arrange_grid(self) -> tuple[int, int] | None:
         """Lay the camera docks out as the grid :func:`camera_grid_shape`
         picks for their count, instead of the one long row Qt gives docks
         added to the same area. Returns the ``(rows, cols)`` applied, or
-        ``None`` when a single row is already right."""
+        ``None`` when a single row is already right — that row then takes
+        half the window's height."""
         shell = self.shell
         docks = self.camera_docks()
-        if shell is None or len(docks) <= 3:
+        if shell is None or not docks:
+            return None
+        if len(docks) <= 3:
+            self._size_row(docks)
             return None
         rows, cols = camera_grid_shape(len(docks))
         cell = lambda r, c: docks[r * cols + c] if r * cols + c < len(docks) else None  # noqa: E731

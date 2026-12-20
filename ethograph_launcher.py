@@ -83,7 +83,7 @@ def precompile_on_first_launch() -> None:
 
 def main() -> None:
     """``ethograph <command>``."""
-    if len(sys.argv) > 1 and sys.argv[1] == "launch":
+    if len(sys.argv) > 1 and sys.argv[1] in ("launch", "open", "unit"):
         precompile_on_first_launch()
     from ethograph.cli import main as cli_main
 

@@ -35,6 +35,7 @@ from qtpy.QtWidgets import (
     QLineEdit,
     QPushButton,
     QSizePolicy,
+    QSlider,
     QSpinBox,
     QSplitter,
     QStyle,
@@ -497,6 +498,9 @@ _COLOR_ROLE = Qt.UserRole + 2
 
 #: Raster dots of a unit that passes the neuron table's filters but is not selected.
 _UNSELECTED_DOT_COLOR = (0, 0, 0)
+#: How far the raster's display lag reaches, in ms: the lead (premotor) and the delay it can undo.
+RASTER_LAG_PREMOTOR_MS = 200
+RASTER_LAG_DELAY_MS = 500
 #: How opaque a period under the raster is: its class's colour, light enough that the spikes on it read.
 _BAND_ALPHA = 90
 
@@ -865,7 +869,6 @@ class EphysWidget(QWidget):
         raster_row = QHBoxLayout()
         raster_row.setSpacing(4)
         raster_row.setContentsMargins(2, 2, 2, 2)
-        self.raster_panel.setLayout(raster_row)
         raster_row.addWidget(QLabel("Raster:"))
         self.raster_render_combo = QComboBox()
         for key, label in RENDER_MODES.items():
@@ -893,6 +896,47 @@ class EphysWidget(QWidget):
         self.raster_tick_width_spin.valueChanged.connect(self._on_raster_tick_width_changed)
         raster_row.addWidget(self.raster_tick_width_spin)
         raster_row.addStretch()
+
+        lag_row = QHBoxLayout()
+        lag_row.setSpacing(4)
+        lag_row.setContentsMargins(2, 0, 2, 2)
+        lag_row.addWidget(QLabel("Lag:"))
+        lag_slider_box = QVBoxLayout()
+        lag_slider_box.setSpacing(0)
+        lag_ends = QHBoxLayout()
+        lag_ends.addWidget(QLabel(f"premotor ({-RASTER_LAG_PREMOTOR_MS} ms)"))
+        lag_ends.addStretch()
+        lag_ends.addWidget(QLabel(f"delay ({RASTER_LAG_DELAY_MS} ms)"))
+        self.raster_lag_slider = QSlider(Qt.Horizontal)
+        self.raster_lag_slider.setRange(-RASTER_LAG_PREMOTOR_MS, RASTER_LAG_DELAY_MS)
+        self.raster_lag_slider.setValue(self.app_state.get_with_default("raster_lag_ms"))
+        self.raster_lag_slider.setToolTip(
+            "Shift every spike on the raster, for display only.\n"
+            "It undoes a lag, so a neuron lines up with what it relates to.\n"
+            "Right (delay): for a neuron that fires that many ms after an event; its spikes\n"
+            "are drawn that much earlier, on the event. Left (premotor): for a neuron that\n"
+            "fires before a movement; its spikes are drawn that much later, on the movement.\n"
+            "The spike times themselves are never changed."
+        )
+        lag_slider_box.addLayout(lag_ends)
+        lag_slider_box.addWidget(self.raster_lag_slider)
+        lag_row.addLayout(lag_slider_box, 1)
+        self.raster_lag_label = QLabel()
+        self.raster_lag_label.setMinimumWidth(60)
+        lag_row.addWidget(self.raster_lag_label)
+        self.raster_lag_reset = QPushButton("0")
+        self.raster_lag_reset.setToolTip("Back to no shift.")
+        self.raster_lag_reset.setFixedWidth(28)
+        self.raster_lag_reset.clicked.connect(lambda: self.raster_lag_slider.setValue(0))
+        lag_row.addWidget(self.raster_lag_reset)
+        self.raster_lag_slider.valueChanged.connect(self._on_raster_lag_changed)
+        self._sync_raster_lag_label()
+        raster_box = QVBoxLayout()
+        raster_box.setSpacing(0)
+        raster_box.setContentsMargins(0, 0, 0, 0)
+        raster_box.addLayout(raster_row)
+        raster_box.addLayout(lag_row)
+        self.raster_panel.setLayout(raster_box)
 
         # What every neuron panel's sidebar shows: the one row order they all
         # follow, and the table that filters, sorts and selects the units.
@@ -1471,6 +1515,35 @@ class EphysWidget(QWidget):
             return float(align.start_time(trial) or 0.0)
         return 0.0
 
+    def trial_spikes(self, unit_ids: list[int], trials: list, pad_s: float = 0.0) -> dict[int | str, np.ndarray]:
+        """The spikes of *unit_ids* in each of *trials*, in seconds from that trial's start.
+
+        *pad_s* reaches that far before the trial's start and past its end
+        (negative times, and times beyond its duration): the recording does
+        not stop where a trial does.
+
+        The same mapping the raster draws with (alignment start + ``ephys_offset``),
+        for every trial at once instead of the one on screen. A trial without
+        timing is left out.
+        """
+        align = getattr(self.app_state, "nwb_alignment", None)
+        collection = getattr(self.app_state, "source_collection", None)
+        if self._tsgroup is None or align is None or collection is None or not unit_ids:
+            return {}
+        table = self._spike_table()
+        ephys_offset = float(getattr(self.app_state, "ephys_offset", 0.0) or 0.0)
+        wanted = np.asarray(unit_ids, dtype=np.int64)
+        spikes: dict[int | str, np.ndarray] = {}
+        for trial in trials:
+            index = collection.trial_index(trial)
+            if index is None:
+                continue
+            # Shifted like the raster: its display lag moves every spike.
+            start = float(align.start_time(trial) or 0.0) + ephys_offset + self.raster_lag_s()
+            times, units = table.window(start - pad_s, start + collection.trial_range(index).duration + pad_s)
+            spikes[trial] = times[np.isin(units, wanted)] - start
+        return spikes
+
     def _trial_ep(self) -> nap.IntervalSet | None:
         """The visible window mapped onto the spike/recording clock.
 
@@ -1623,10 +1696,14 @@ class EphysWidget(QWidget):
         rows = self._raster_rows(self.ordered_unit_ids())
         rule = self.burst_rule()
         self._sync_raster_title(rule)
+        # The spikes that land in the window once shifted are the ones a lag later on their own clock.
+        lag = self.raster_lag_s()
+        if lag:
+            trial_ep = nap.IntervalSet(float(trial_ep.start[0]) + lag, float(trial_ep.end[0]) + lag)
         table = self._spike_table() if rule is None else self._burst_spike_table(rule, trial_ep)
         times, units = table.window(float(trial_ep.start[0]), float(trial_ep.end[0]))
         entries = group_by_color(
-            times - self._ephys_offset(), units, rows, self._multi_cluster_colors, _UNSELECTED_DOT_COLOR
+            times - self._ephys_offset() - lag, units, rows, self._multi_cluster_colors, _UNSELECTED_DOT_COLOR
         )
         self.plot_container.raster_plot.set_multi_cluster_spike_data(entries)
         self._draw_raster_intervals()
@@ -1682,7 +1759,8 @@ class EphysWidget(QWidget):
             df = df[df["trial"].astype(str) == str(self.app_state.trials_sel)]
         starts, ends, keys, colors = [], [], [], []
         for trial, part in df.groupby("trial", sort=False):
-            shift = self.app_state.to_display(trial, 0.0)
+            # Per-unit periods are neural events: they move with the spikes.
+            shift = self.app_state.to_display(trial, 0.0) - self.raster_lag_s()
             for onset, offset, label_id in zip(part["onset_s"], part["offset_s"], part["labels"], strict=True):
                 unit = unit_of.get(int(label_id))
                 if unit is None or not np.isfinite(offset) or int(unit) not in rows:
@@ -1771,6 +1849,26 @@ class EphysWidget(QWidget):
         self.app_state.raster_render_mode = self.raster_render_combo.currentData()
         if self.plot_container:
             self.plot_container.raster_plot.refresh()
+
+    def raster_lag_s(self) -> float:
+        """What is subtracted from a spike's time to draw it, in seconds.
+
+        The slider undoes a lag: towards "delay" the spikes are drawn that
+        much earlier, on the event they answer; towards "premotor" later, on
+        the movement they lead.
+        """
+        return self.app_state.get_with_default("raster_lag_ms") / 1000.0
+
+    def _on_raster_lag_changed(self, lag_ms: int) -> None:
+        self.app_state.raster_lag_ms = lag_ms
+        self._sync_raster_lag_label()
+        self._draw_raster()
+
+    def _sync_raster_lag_label(self) -> None:
+        lag_ms = self.app_state.get_with_default("raster_lag_ms")
+        self.raster_lag_label.setText(f"{lag_ms:+d} ms" if lag_ms else "0 ms")
+        # A shifted raster is not the recording: make it impossible to overlook.
+        self.raster_lag_label.setStyleSheet("color: #d9534f; font-weight: bold;" if lag_ms else "")
 
     def _on_raster_tick_width_changed(self, width: int) -> None:
         self.app_state.raster_tick_width = width
@@ -2263,6 +2361,18 @@ class EphysWidget(QWidget):
         items = [self._source_item(row, cid_col) for row in rows]
         return [int(item.text()) for item in items if item is not None]
 
+    def focused_unit_ids(self) -> list[int]:
+        """The units the user is looking at: the selected rows, else the one unit the filters leave.
+
+        A table filtered down to a single unit shows that unit in every panel
+        without a row being selected, so it counts as chosen.
+        """
+        selected = self.selected_unit_ids()
+        if selected:
+            return selected
+        shown = self.filtered_unit_ids()
+        return [int(shown[0])] if len(shown) == 1 else []
+
     def _on_unit_row_clicked(self, click_info: dict) -> None:
         """Ctrl+click on a row of the raster or of a firing-rate heatmap toggles its units in the table."""
         ctrl = click_info.get("modifiers", Qt.NoModifier) & Qt.ControlModifier
@@ -2277,6 +2387,42 @@ class EphysWidget(QWidget):
         else:
             return
         self.toggle_units_selected(unit_ids)
+
+    def select_unit(self, unit_id: int | str) -> bool:
+        """Select exactly *unit_id* in the neuron table, as a click on its row does; ``False`` when it has no row."""
+        cid_col = self._find_col_by_header("", exact="id")
+        if cid_col is None:
+            return False
+        proxy = self._cluster_proxy
+        for row in range(proxy.rowCount()):
+            item = self._source_item(row, cid_col)
+            if item is not None and item.text() == str(unit_id):
+                index = proxy.index(row, 0)
+                self.cluster_table.selectionModel().select(
+                    index, QItemSelectionModel.ClearAndSelect | QItemSelectionModel.Rows
+                )
+                self.cluster_table.scrollTo(index)
+                return True
+        return False
+
+    def show_only_unit(self, unit_id: int | str) -> bool:
+        """Filter the neuron table down to *unit_id* and select it; ``False`` when the table has no such unit.
+
+        The table's filters are the one unit filter, so the raster, the firing
+        rates and the PSTH all narrow to that unit. The filter sits on the
+        ``id`` column like one set by hand, and is cleared there; the other
+        column filters are dropped, since any of them could be hiding the unit.
+        """
+        cid_col = self._find_col_by_header("", exact="id")
+        if cid_col is None or str(unit_id) not in self._filter_col_cats.get(cid_col, []):
+            return False
+        self._cluster_proxy.clear_filters()
+        self._filter_cat_active = {cid_col: {str(unit_id)}}
+        self._filter_num_active.clear()
+        self._cluster_proxy.set_cat_filter(cid_col, {str(unit_id)})
+        self._update_header_active_filters()
+        self._on_unit_filter_changed()
+        return self.select_unit(unit_id)
 
     def toggle_units_selected(self, unit_ids: list[int]) -> None:
         """Flip the table selection of *unit_ids*, leaving the rest of the selection as it is."""
@@ -2452,7 +2598,11 @@ class EphysWidget(QWidget):
             color = self._multi_cluster_colors.get(cluster_id)
             cid_item = model.item(row, cid_col)
             if cid_item:
-                cid_item.setData(QColor(*color[:3]) if color else None, _COLOR_ROLE)
+                wanted = QColor(*color[:3]) if color else None
+                # Writing an unchanged colour still announces a change, and a table
+                # filtered on this column answers by re-selecting: an endless loop.
+                if cid_item.data(_COLOR_ROLE) != wanted:
+                    cid_item.setData(wanted, _COLOR_ROLE)
 
     def _jump_to_first_spike(self):
         if not self.plot_container or not self.plot_container.is_ephystrace():

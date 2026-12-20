@@ -640,6 +640,11 @@ class AppStateSpec:
         # Tick width in pixels; 0 lets the raster pick one from how crowded the view is.
         "raster_tick_width": (int, 0, True),
         "raster_row_order": (str, "depth", True),
+        # The lag the raster is drawn with, in ms: display only, spikes are never
+        # changed. Positive (the "delay" side) undoes a delay: they are
+        # drawn that many ms earlier; negative ("premotor") later. Not saved: a
+        # shifted raster must never come back unasked.
+        "raster_lag_ms": (int, 0, False),
         # The pasted unit order; unit ids belong to one dataset.
         "raster_custom_unit_order": (list[int], [], True, SCOPE_LOCAL),
         # Burst filters made for the raster (labels.feature_events.BurstRule.to_dict), each a

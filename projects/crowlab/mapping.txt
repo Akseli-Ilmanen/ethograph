@@ -34,5 +34,6 @@
 36 pelletStickLost 1
 37 pelletReach 1
 38 pelletBring 1
+39 pelletMovement 1
 50 stimulation 0
 51 sleep 0

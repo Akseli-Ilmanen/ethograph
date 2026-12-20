@@ -192,6 +192,9 @@ class TopBarBuilder:
         # source the grids and label navigation can walk — see
         # gui/dialog_feature_labels.py.
         menu.addAction("Labels: Create from a feature…", self._open_feature_labels)
+        # One row of labels per trial, click a row to go there — a window that
+        # stays open while labelling. See gui/plots_trialoverview.py.
+        menu.addAction("Labels: Trial overview", self._open_trial_overview)
 
         menu.addSeparator()
         # Two clicks on any time panel -> duration and y-range between them,
@@ -315,6 +318,12 @@ class TopBarBuilder:
         self._label_inconsistency_dialog.show()
         self._label_inconsistency_dialog.raise_()
         self._label_inconsistency_dialog.activateWindow()
+
+    def _open_trial_overview(self):
+        """Show the trial overview window (Tools)."""
+        from .plots_trialoverview import open_trial_overview
+
+        open_trial_overview(self.meta, self.shell)
 
     def _open_bulk_labels(self):
         """Curate / delete / purge labels across many trials at once (Tools)."""
