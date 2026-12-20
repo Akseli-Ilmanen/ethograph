@@ -41,6 +41,20 @@ Training a better pose model with more frames, or editing a pose file.
 Precise (sub-frame) clicking, the timeline marker, and which channel Play sounds.
 :::
 
+:::{grid-item-card} {fas}`bars-staggered` Trial overview
+:link: trial_overview
+:link-type: doc
+
+One row of labels per trial; click a row to go to that trial.
+:::
+
+:::{grid-item-card} {fas}`link` Open from a link
+:link: open_from_link
+:link-type: doc
+
+Session files, `ethograph open` and `ethograph://` links from other tools.
+:::
+
 :::{grid-item-card} {fas}`keyboard` Shortcuts
 :link: shortcuts
 :link-type: doc
@@ -66,6 +80,8 @@ changepoints/index
 refinement
 metadata
 playback
+trial_overview
+open_from_link
 shortcuts
 troubleshooting
 ```
