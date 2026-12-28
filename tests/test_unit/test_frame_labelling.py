@@ -41,7 +41,7 @@ class _State:
         self.label_intervals = empty_intervals()
         self.changes_saved = True
         self.label_drawing_armed = False
-        self.editable_label_ids = None
+        self.active_label_ids = None
         self.ready = True
         self.edits: list[str] = []
 
@@ -56,6 +56,9 @@ class _State:
 
     def set_trial_intervals(self, _trial, df):
         self.label_intervals = df
+
+    def other_branch_label_ids(self, _label_id):
+        return set()
 
     def record_label_edit(self, description, trial=None):
         self.edits.append(description)
@@ -105,7 +108,7 @@ class _Labels:
     _current_receiver = LabelsWidget._current_receiver
     _mark_changes_unsaved = LabelsWidget._mark_changes_unsaved
     _edit_label = LabelsWidget._edit_label
-    _refuse_foreign_branch = LabelsWidget._refuse_foreign_branch
+    _refuse_hidden_branch = LabelsWidget._refuse_hidden_branch
     _is_editable_label = LabelsWidget._is_editable_label
     ready_for_label_click = LabelsWidget.ready_for_label_click
     labels_TO_KEY = LabelsWidget.labels_TO_KEY
@@ -115,7 +118,6 @@ class _Labels:
     def __init__(self, state: _State):
         self.app_state = state
         self._mappings = MAPPINGS
-        self.app_state._active_branch = 0
         self._branch_sections = {}
         self.plot_container = None
         self.data_widget = None

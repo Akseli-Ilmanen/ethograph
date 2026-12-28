@@ -9,7 +9,9 @@ in ``config.trials.where``.
 
 from __future__ import annotations
 
+import gc
 import logging
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable, Iterator
@@ -29,7 +31,7 @@ from ethograph.io.catalog import (
     catalog_from_xarray,
 )
 from ethograph.io.data_loader import LoadResult, load_features_dataset, tree_loader
-from ethograph.io.video_feature_files import AttachResult, VideoFeatureFiles, attach_video_features
+from ethograph.io.video_feature_files import ARRAY_SUFFIX, AttachResult, VideoFeatureFiles, attach_video_features
 from ethograph.io.video_probe import probe_video
 from ethograph.labels.intervals import LABELING_AUTOMATED
 from ethograph.labels.tsv_store import get_trial_from_tsv
@@ -295,12 +297,59 @@ def _serve_tree(session: Session, dt: Any) -> None:
     )
 
 
+def _replace_mapped(new: Path, target: Path) -> None:
+    """Move *new* over *target*, which an earlier session of this process may still have memory-mapped.
+
+    Windows refuses to replace a mapped file, and a session nobody holds any
+    more keeps its map until the garbage collector reaches it.
+    """
+    try:
+        new.replace(target)
+    except PermissionError:
+        gc.collect()
+        try:
+            new.replace(target)
+        except PermissionError as e:
+            new.unlink()
+            raise PermissionError(
+                f"{target} is out of date but still in use — close the sessions or programs that have it open "
+                "(or restart Python), then try again"
+            ) from e
+
+
+def _feral_embedding_file(folder: Path, video: str) -> Path | None:
+    """The ``.npy`` holding FERAL's embeddings of *video*, unpacked from its ``.npz`` when that is newer.
+
+    FERAL names its file after the whole video name (``clip.mp4.npz``); the
+    array goes beside it as ``clip.npy``, which is what can be memory-mapped
+    and what every folder of video features is matched by. The copy takes the
+    ``.npz``'s own modification time, so a rerun counts as newer even when it
+    was computed on another machine before this one was unpacked.
+    """
+    archive = folder / f"{video}.npz"
+    array = folder / f"{Path(video).stem}{ARRAY_SUFFIX}"
+    if not archive.is_file():
+        return array if array.is_file() else None
+    stat = archive.stat()
+    if array.is_file() and array.stat().st_mtime_ns >= stat.st_mtime_ns:
+        return array
+    partial = array.with_name(f"{array.name}.partial")
+    with np.load(archive) as npz, partial.open("wb") as f:
+        np.save(f, npz["embeddings"])
+    os.utime(partial, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+    _replace_mapped(partial, array)
+    logger.info("Unpacked %s → %s", archive, array.name)
+    return array
+
+
 def attach_feral_embeddings(session: Session, config: SegmentConfig) -> AttachResult | None:
     """Attach the embeddings FERAL wrote for this session's videos as the variable ``feral``.
 
     ``extractor: feral`` names features made outside: ``feral infer
-    --save_embeddings`` leaves one ``{video stem}.npy`` per video under
-    ``{root}/feral/embeddings/``, for every session at once. This session's
+    --save_embeddings`` leaves one ``{video name}.npz`` per video under
+    ``{root}/feral/embeddings/``, for every session at once; each is unpacked
+    to a ``{video stem}.npy`` beside it (a ``.npy`` alone is read as it is).
+    This session's
     files are the ones named after its own camera files
     (``video_features.camera``), attached exactly as ``video_feature_folders``
     are. The video's rate is the alignment's, else read off the first video
@@ -320,12 +369,12 @@ def attach_feral_embeddings(session: Session, config: SegmentConfig) -> AttachRe
         return None
     alignment = session.result.nwb_alignment
     device = session.video_device(config.video_features.camera)
-    stems: dict[str, Path] = {}
+    videos: dict[str, str] = {}
     for trial in session.trial_ids:
         name = alignment.media_filename(trial, "video", device)
         if name:
-            stems.setdefault(Path(name).stem, folder / f"{Path(name).stem}.npy")
-    files = [path for path in stems.values() if path.is_file()]
+            videos.setdefault(Path(name).stem, Path(name).name)
+    files = [path for video in videos.values() if (path := _feral_embedding_file(folder, video)) is not None]
     if not files:
         if selected:
             raise FileNotFoundError(

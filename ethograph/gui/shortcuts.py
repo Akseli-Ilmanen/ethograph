@@ -192,7 +192,6 @@ def bind_global_shortcuts(meta_widget):
     # Auto-guarded (Ctrl+Z is a text-editing key), so it undoes labels only
     # when the user is not typing.
     bind("Ctrl+Z", labels_widget.undo_last_label_edit)
-    bind("Shift+B", labels_widget.toggle_branch, guarded=True)
     bind("Ctrl+I", lambda: app_state.toggle_key_sel("individual", data_widget))
     bind("Ctrl+K", lambda: app_state.toggle_key_sel("keypoint", data_widget))
 

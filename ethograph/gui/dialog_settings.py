@@ -44,7 +44,6 @@ from qtpy.QtWidgets import (
     QVBoxLayout,
 )
 
-from ethograph.gui.app_constants import MAX_LABEL_BRANCHES
 from ethograph.gui.file_dialogs import browse_open_file
 from ethograph.gui.notify import notify
 from ethograph.gui.plots_skeleton import pose_for_editor
@@ -158,9 +157,9 @@ class LabelMappingDialog(QDialog):
         self.table.setItem(row, 1, QTableWidgetItem(str(name)))
 
         spin = QSpinBox(self.table)
-        spin.setRange(0, MAX_LABEL_BRANCHES - 1)
-        spin.setValue(max(0, min(int(branch), MAX_LABEL_BRANCHES - 1)))
-        spin.setToolTip(f"Branch: 0 draws full, 1 top1, 2 top2 ({MAX_LABEL_BRANCHES} branches is the renderer's limit)")
+        spin.setRange(0, 999)
+        spin.setValue(int(branch))
+        spin.setToolTip("Branch: classes on different branches may overlap in time")
         self.table.setCellWidget(row, 2, spin)
 
         combo = QComboBox(self.table)

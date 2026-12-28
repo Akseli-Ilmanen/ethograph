@@ -32,9 +32,10 @@ LABELS_OVERLAY_BOX_MARGIN = 5
 LABELS_OVERLAY_TEXT_SIZE = 18
 LABELS_OVERLAY_FALLBACK_SIZE = (100, 100)
 
-#: Fixed branch -> draw-position mapping: branch 0 renders "full" (main), 1
-#: "top1", 2 "top2". A hard rule of the renderer, not a preference.
-MAX_LABEL_BRANCHES = 3
+#: Where the shown branches draw, lowest branch first. A mapping may hold any
+#: number of branches; the renderer has room for this many at once.
+LABEL_POSITIONS = ("main", "top1", "top2")
+MAX_SHOWN_BRANCHES = len(LABEL_POSITIONS)
 
 # Per-plot-type label rendering modes (label_drawing_mixin.py, widgets_labels.py)
 LABEL_OVERLAY_MODE_FULL = "full"

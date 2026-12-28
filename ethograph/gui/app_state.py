@@ -17,7 +17,7 @@ import yaml
 from qtpy.QtCore import QObject, QTimer, Signal
 
 import ethograph as eto
-from ethograph.gui.app_constants import DEFAULT_LABEL_OVERLAY_MODES, LABELLING_MODE_PLOTS
+from ethograph.gui.app_constants import DEFAULT_LABEL_OVERLAY_MODES, LABEL_POSITIONS, LABELLING_MODE_PLOTS
 from ethograph.gui.notify import notify
 from ethograph.io.catalog import INDIVIDUAL_DIMS
 from ethograph.io.metadata_table import load_metadata_df
@@ -378,10 +378,6 @@ class AppStateSpec:
         # single-camera wizard "Pair" run). SCOPE_GLOBAL: a viewing habit, not
         # a per-dataset fact — the next drop is usually shaped like the last one.
         "drop_layout": (str, "same_trial", True),
-        # The label branch the user was editing last. SCOPE_GLOBAL: a working
-        # habit that follows the user; a branch the current mapping lacks falls
-        # back to its first branch (widgets_labels.restore_active_branch).
-        "active_branch": (int, 0, True),
         "_labels_file_path": (
             str | None,
             None,
@@ -761,12 +757,9 @@ class ObservableAppState(QObject):
         self._label_history = LabelHistory()
         self._metadata_df: pd.DataFrame | None = None
         self._label_mappings: dict | None = None
-        # Label branches have a fixed position mapping: branch 0 always draws
-        # "full" (the entire plot), branch 1 always draws "top1", branch 2
-        # always draws "top2" — there are never more than 3 branches. Only
-        # one branch is "active" (editable by clicking/labeling) at a time;
-        # each branch's overlay visibility is independent of whether it's active.
-        self._active_branch: int = 0
+        # A mapping holds any number of label branches, of which at most
+        # MAX_SHOWN_BRANCHES are shown at once (see branch_positions). Every
+        # shown branch is editable; a hidden one is locked.
         self._branch_shown: dict[int, bool] = {0: True}
         # The panel the user last clicked, whose pinned individual (if any)
         # is the one a new label is about. See selected_individual().
@@ -836,9 +829,8 @@ class ObservableAppState(QObject):
         """Return label IDs belonging to any branch currently shown as an overlay.
 
         Returns None when no mappings are loaded (meaning all IDs allowed).
-        This gates which existing labels can be clicked/selected/displayed —
-        it is independent of which branch is *editable* (see
-        :attr:`editable_label_ids`).
+        This is the one gate on labels: what is shown can be clicked, drawn
+        and edited; a hidden branch is locked.
         """
         mappings = self._label_mappings
         if not mappings:
@@ -852,20 +844,29 @@ class ObservableAppState(QObject):
         return {b for b, shown in self._branch_shown.items() if shown}
 
     @property
-    def editable_label_ids(self) -> set[int] | None:
-        """Label IDs belonging to the currently active (editable) branch.
+    def branch_positions(self) -> dict[int, str]:
+        """Draw position of every shown branch that has classes, lowest branch first.
 
-        New labels are only ever drawn into the active branch; labels of
-        every other branch must never be trimmed/overwritten by it,
-        regardless of whether those other branches are currently shown.
+        Drawing and click lookup both read this, so a click always resolves to
+        the branch drawn under it.
         """
-        mappings = self._label_mappings
-        if not mappings:
-            return None
+        populated = {
+            data.get("branch", 0)
+            for lid, data in (self._label_mappings or {}).items()
+            if isinstance(lid, int) and lid != 0
+        }
+        return dict(zip(sorted(self._shown_branches & populated), LABEL_POSITIONS, strict=False))
+
+    def other_branch_label_ids(self, label_id: int) -> set[int]:
+        """Label IDs of every branch but *label_id*'s own, shown or hidden.
+
+        Placing a label trims only its own branch, so these are the ones it
+        must leave alone.
+        """
+        mappings = self._label_mappings or {}
+        own = mappings.get(label_id, {}).get("branch", 0)
         return {
-            lid
-            for lid, data in mappings.items()
-            if isinstance(lid, int) and data.get("branch", 0) == self._active_branch
+            lid for lid, data in mappings.items() if isinstance(lid, int) and lid != 0 and data.get("branch", 0) != own
         }
 
     @property
@@ -1149,7 +1150,6 @@ class ObservableAppState(QObject):
             "_label_history",
             "_metadata_df",
             "_label_mappings",
-            "_active_branch",
             "_branch_shown",
         ):
             super().__setattr__(name, value)

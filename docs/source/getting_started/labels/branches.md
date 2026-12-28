@@ -13,8 +13,8 @@ Branches let you keep **independent, overlapping tiers** (e.g. transient
 `song`/`peck`/`jump` events vs. longer `active`/`resting`/`sleep` states)
 that never trim each other.
 
-Analogous to **git branches**: only one branch is active (editable) at a
-time, and changes you make in one branch can never change labels in another.
+Every branch you show can be edited, and a label placed in one branch never
+trims labels in another.
 
 ```{tip}
 **A new question is a new branch — and the old branch can help answer it.**
@@ -35,39 +35,38 @@ its own targets learns to copy them.
 
 ---
 
-## Fixed branch positions
+## Choosing which branches to show
 
-You can have up to **3 branches**, shown simultaneously, each with a fixed draw position:
+You can have **as many branches as you like**, and show up to **3 at once**.
+The first three are shown by default; use the checkbox next to a branch's name
+to choose others. With three ticked, untick one to free its place. The shown
+branches are drawn in order of their number:
 
-| Branch | Draws as |
-|--------|----------|
-| `0` | **Full** --- fills the plot |
-| `1` | **Top 1** --- thin top strip |
-| `2` | **Top 2** --- thin strip below Top 1 |
+| Shown branch | Draws as |
+|--------------|----------|
+| lowest | **Full** --- fills the plot |
+| second | **Top 1** --- thin top strip |
+| third | **Top 2** --- thin strip below Top 1 |
 
 If Top 1/Top 2 are shown, Full automatically stops short of them instead of
 covering them.
 
-Exactly one branch is **active** (editable) at a time. Only the active
-branch's labels can be created, deleted (Ctrl+D) or edited (Ctrl+E) ---
-labels on other branches are protected while shown.
+**Every shown branch is editable; a hidden branch is locked.** There is nothing
+to switch between: a label's key already says which branch it goes to, and
+Ctrl+E (edit) and Ctrl+D (delete) act on the label you clicked. To protect a
+finished branch, untick it --- pressing one of its keys then only shows a
+message.
 
-Any label you can **see** can be clicked to select it, whatever branch is
-active, so playback (V) works on every shown branch — and on a
-**prediction** too, clicked on its own predictions panel. Selecting a label
-from another branch leaves the active branch alone: it does not change which
-label class a new label would be drawn with, and Ctrl+D / Ctrl+E on it are
-refused with a message telling you to activate its branch first. A selected
-prediction is refused the same way — it is read-only, never editable or
-deletable.
+Any label you can **see** can be clicked to select it, play it (V), edit it or
+delete it. Where branches overlap, the strip you click in decides which label
+is meant. A **prediction**, clicked on its own predictions panel, can be
+selected and played too, but it is read-only.
 
-- Click a branch's name in the Labels panel to make it active (highlighted).
 - Each branch has its own **checkbox** (left of its **x** delete button) to
-  show/hide it as an overlay --- independent of which branch is active.
-- **Shift+B** swaps the active branch with the previously-active one.
+  show or hide it.
 - Drag a label row between branch tables to move it; the mapping file
   updates automatically.
-- **+** adds a new branch (max 3); **x** deletes one (must be empty first).
+- **+** adds a new branch; **x** deletes one (must be empty first).
 - Imported **predictions** never use a branch strip: each file gets its own
   panel (see {ref}`target-prediction-panels`).
 
@@ -75,8 +74,8 @@ deletable.
 
 ## Assigning branches in `mapping.txt`
 
-Add a third column to any line in `mapping.txt` (values `0`-`2`; omitted
-defaults to `0`):
+Add a third column to any line in `mapping.txt` (any whole number from
+`0`; omitted defaults to `0`):
 
 ```
 0 background

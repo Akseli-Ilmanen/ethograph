@@ -174,7 +174,7 @@ class TrialOverviewPlot(pg.PlotWidget):
         #: A ``SORT_ORDERS`` key.
         self.sort_order = "table"
         #: The label branch whose labels the rows hold; ``None`` is every branch at once.
-        self.branch: int | None = self.app_state._active_branch
+        self.branch: int | None = min(self.app_state.branch_positions, default=None)
         #: An ``EXTENTS`` key: the labelled part of each trial, or the whole of it.
         self.extent_mode = "labels"
         #: Seconds shown either side of the labelled part.

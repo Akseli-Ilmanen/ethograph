@@ -26,14 +26,20 @@
 25 lookgToFallingPellet 0
 26 postNod 0
 27 reachRightCornerInTwo 0
+28 stickPulledOut 1 point
+29 stickBeakAligned 1 point
+30 boxEntered 1 point
 31 pelletStickFirstContact 1 point
 32 pelletStickLastContact 1 point
-33 pelletStickContact 1
-34 pelletReady 1
-35 pelletBeakContact 1
-36 pelletStickLost 1
+33 boxLeft 1 point
+34 stickInserted 1 point
 37 pelletReach 1
 38 pelletBring 1
-39 pelletMovement 1
+39 pelletMovement 3
+40 pelletLost 2
 50 stimulation 0
-51 sleep 0
+101 Pellet_Feeder_Motor
+102 Pellet_Rutsche
+103 Klappe_auf
+104 Schieber
+105 Klappe_zu

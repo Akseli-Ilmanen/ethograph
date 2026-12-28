@@ -10,6 +10,7 @@ the chunk stride derived from the video's own rate.
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import numpy as np
@@ -340,6 +341,54 @@ def test_embeddings_attach_as_the_feral_variable(project: Path):
     assert ds is not None and "feral" in ds.data_vars
     assert ds["feral"].dims == ("time", "feral_dims") and ds["feral"].shape == (N_FRAMES, 4)
     assert "feral" in session.result.catalog.feature_choices()
+
+
+def _embeddings_folder(project: Path) -> Path:
+    folder = project / "feral" / EMBEDDINGS_DIR
+    folder.mkdir(parents=True)
+    return folder
+
+
+def _write_npz(folder: Path, trial: int, value: float, mtime: float) -> Path:
+    """What FERAL's ``EmbeddingWriter`` saves: named after the whole video name, extension included."""
+    path = folder / f"s1_trial{trial}_{CAMERA}.mp4.npz"
+    np.savez(path, embeddings=np.full((N_FRAMES, 4), value, dtype=np.float32), metadata=json.dumps({"n_frames": 30}))
+    os.utime(path, (mtime, mtime))
+    return path
+
+
+def _attached(project: Path, trial: int) -> np.ndarray:
+    cfg = load_config(project / "config.yaml")
+    ds = open_session(cfg.sessions[0], cfg).trial_dataset(trial)
+    assert ds is not None
+    return np.array(ds["feral"])
+
+
+def test_npz_embeddings_are_unpacked_and_attach(project: Path):
+    folder = _embeddings_folder(project)
+    for trial in (1, 2, 3, 4):
+        _write_npz(folder, trial, float(trial), mtime=1_000)
+    for trial in (1, 4):
+        np.testing.assert_array_equal(_attached(project, trial), np.full((N_FRAMES, 4), trial))
+    assert sorted(p.name for p in folder.glob("*.npy")) == [f"s1_trial{t}_{CAMERA}.npy" for t in (1, 2, 3, 4)]
+    assert not list(folder.glob("*.partial"))
+
+
+def test_rerun_npz_replaces_its_unpacked_npy(project: Path):
+    folder = _embeddings_folder(project)
+    _write_npz(folder, 1, 1.0, mtime=1_000)
+    assert (_attached(project, 1) == 1.0).all()
+    # newer than the first .npz, yet older than the moment that one was unpacked:
+    # a rerun on another machine, copied here with its own timestamp
+    _write_npz(folder, 1, 2.0, mtime=2_000)
+    assert (_attached(project, 1) == 2.0).all()
+
+
+def test_npz_older_than_its_npy_is_not_unpacked_again(project: Path):
+    folder = _embeddings_folder(project)
+    _write_npz(folder, 1, 1.0, mtime=1_000)
+    np.save(folder / f"s1_trial1_{CAMERA}.npy", np.full((N_FRAMES, 4), 7.0, dtype=np.float32))
+    assert (_attached(project, 1) == 7.0).all()
 
 
 def test_missing_embeddings_are_an_error_once_the_column_is_selected(project: Path):

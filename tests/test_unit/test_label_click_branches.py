@@ -1,10 +1,7 @@
-"""Clicking a visible label selects it, whatever branch is active.
+"""Every shown branch is editable, a hidden one is locked.
 
-Selection is what playback (V), the space-plot highlight and the heatmap sort
-read, so gating it on the *active* branch made all three silently do nothing on
-a label the user could plainly see and had just clicked.  The gate is now the
-*shown* branches; only mutation (Ctrl+D delete, Ctrl+E edit) and the class new
-labels are drawn with stay scoped to the active branch.
+The label under a click says which branch is meant, and placing a label trims
+only that label's own branch.
 """
 
 from pathlib import Path
@@ -30,13 +27,13 @@ class _State:
     """Just enough app_state, reusing the real branch-set properties."""
 
     active_label_ids = ObservableAppState.active_label_ids
-    editable_label_ids = ObservableAppState.editable_label_ids
+    other_branch_label_ids = ObservableAppState.other_branch_label_ids
     _shown_branches = ObservableAppState._shown_branches
+    branch_positions = ObservableAppState.branch_positions
 
-    def __init__(self, active_branch: int, shown: dict[int, bool]):
+    def __init__(self, shown: dict[int, bool]):
         self._label_mappings = MAPPINGS
         self._branch_shown = shown
-        self._active_branch = active_branch
         self.label_intervals = _intervals()
         self.trials_sel = 0
         self.video = None
@@ -66,7 +63,8 @@ class _Labels:
     _prediction_rows = LabelsWidget._prediction_rows
     _is_editable_label = LabelsWidget._is_editable_label
     _adopt_clicked_class = LabelsWidget._adopt_clicked_class
-    _refuse_foreign_branch = LabelsWidget._refuse_foreign_branch
+    _refuse_hidden_branch = LabelsWidget._refuse_hidden_branch
+    _apply_label = LabelsWidget._apply_label
     _delete_label = LabelsWidget._delete_label
     _edit_label = LabelsWidget._edit_label
 
@@ -75,6 +73,10 @@ class _Labels:
         self._mappings = MAPPINGS
         self.plot_container = None
         self.data_widget = None
+        self.changepoints_widget = None
+        self.frame_labelling = False
+        self.first_click = None
+        self.second_click = None
         self.meta_widget = None
         self.selected_labels = 1
         self.current_labels = None
@@ -91,6 +93,15 @@ class _Labels:
     # Stubs for the surroundings the click path touches.
     def _to_display(self, t_rel):
         return t_rel
+
+    def _current_individual(self):
+        return "bird1"
+
+    def _post_label_cleanup(self, *_args):
+        pass
+
+    def _seek_to_frame(self, _time_s):
+        pass
 
     def _current_receiver(self):
         return ""
@@ -118,53 +129,53 @@ def _intervals() -> pd.DataFrame:
 
 @pytest.fixture
 def widget():
-    """Branch 0 active, both branches shown."""
-    return _Labels(_State(active_branch=0, shown={0: True, 1: True}))
+    """Both branches shown, a branch-0 class last used."""
+    return _Labels(_State(shown={0: True, 1: True}))
 
 
-def test_a_shown_label_of_another_branch_is_selectable(widget):
+def test_clicking_a_shown_label_makes_its_class_the_one_drawn(widget):
     assert widget._check_labels_click(3.5, "bird1") is True
-    assert widget.current_labels_pos == 1, "the branch-1 label under the click was not selected"
-    assert widget.current_labels == 2
+    assert widget.current_labels_pos == 1
+    assert widget.selected_labels == 2
 
 
-def test_selecting_it_does_not_change_the_drawing_class(widget):
+def test_a_click_does_not_change_the_class_of_a_half_placed_label(widget):
+    widget.first_click = 0.5
     widget._check_labels_click(3.5, "bird1")
-    assert widget.selected_labels == 1, "clicking another branch's label changed what would be drawn"
-
-
-def test_the_active_branch_still_sets_the_drawing_class(widget):
-    widget.selected_labels = 0
-    widget._check_labels_click(1.5, "bird1")
-    assert widget.current_labels_pos == 0
     assert widget.selected_labels == 1
 
 
-def test_a_hidden_branch_stays_unclickable():
-    w = _Labels(_State(active_branch=0, shown={0: True, 1: False}))
-    assert w._check_labels_click(3.5, "bird1") is False
-    assert w.current_labels_pos is None
-
-
-def test_deleting_another_branchs_label_is_refused(widget):
-    widget._check_labels_click(3.5, "bird1")
-    widget._delete_label()
-    assert len(widget.app_state.label_intervals) == 2, "a branch-1 label was deleted while branch 0 was active"
-    assert widget.current_labels_pos == 1, "the refused delete dropped the selection"
-
-
-def test_deleting_the_active_branchs_label_still_works(widget):
-    widget._check_labels_click(1.5, "bird1")
+@pytest.mark.parametrize(("t", "row"), [(1.5, 0), (3.5, 1)])
+def test_a_label_of_any_shown_branch_can_be_edited_and_deleted(widget, t, row):
+    widget._check_labels_click(t, "bird1")
+    widget._edit_label()
+    assert widget.old_labels_pos == row
     widget._delete_label()
     assert len(widget.app_state.label_intervals) == 1
-    assert widget.current_labels_pos is None
 
 
-def test_editing_another_branchs_label_is_refused(widget):
-    widget._check_labels_click(3.5, "bird1")
-    widget._edit_label()
-    assert widget.old_labels_pos is None, "edit mode was entered for a non-editable branch"
-    assert widget.ready_for_label_click is False
+def test_a_hidden_branch_is_locked():
+    w = _Labels(_State(shown={0: True, 1: False}))
+    assert w._check_labels_click(3.5, "bird1") is False
+    # Selected before its branch was hidden.
+    w.current_labels_pos, w.current_labels = 1, 2
+    w._delete_label()
+    assert len(w.app_state.label_intervals) == 2
+    w._edit_label()
+    assert w.old_labels_pos is None
+
+
+@pytest.mark.parametrize("label", [1, 2])
+def test_placing_a_label_trims_only_its_own_branch(widget, label):
+    other = 3 - label
+    widget.selected_labels = label
+    widget.first_click, widget.second_click = 0.0, 5.0
+    widget._apply_label()
+    df = widget.app_state.label_intervals
+    before = _intervals()
+    kept = df[df["labels"] == other][["onset_s", "offset_s"]].to_numpy().tolist()
+    assert kept == before[before["labels"] == other][["onset_s", "offset_s"]].to_numpy().tolist()
+    assert df[df["labels"] == label][["onset_s", "offset_s"]].to_numpy().tolist() == [[0.0, 5.0]]
 
 
 # ---------------------------------------------------------------------------
@@ -222,7 +233,7 @@ def test_a_selected_prediction_cannot_be_deleted_or_edited(with_predictions):
 
 # ---------------------------------------------------------------------------
 # Branches overlap in time: a click is resolved by the band under the cursor,
-# then by the active branch — never by which row happens to come first.
+# then by the branch last used — never by which row happens to come first.
 # ---------------------------------------------------------------------------
 
 
@@ -236,30 +247,31 @@ class _Bands:
         return self.position
 
 
-def _overlapping(active_branch: int, position: str | None = None) -> _Labels:
+def _overlapping(last_used: int, position: str | None = None) -> _Labels:
     """A branch-0 label (row 2) lying under the longer branch-1 label (row 1)."""
-    w = _Labels(_State(active_branch=active_branch, shown={0: True, 1: True}))
+    w = _Labels(_State(shown={0: True, 1: True}))
+    w.selected_labels = last_used
     under = {"onset_s": 3.2, "offset_s": 3.8, "labels": 1, "individual": "bird1", "event_type": "state"}
     w.app_state.label_intervals = pd.concat([_intervals(), pd.DataFrame([under])], ignore_index=True)
     w.plot_container = _Bands(position)
     return w
 
 
-@pytest.mark.parametrize(("active_branch", "row"), [(0, 2), (1, 1)])
-def test_overlapping_branches_resolve_to_the_active_one(active_branch, row):
-    w = _overlapping(active_branch)
+@pytest.mark.parametrize(("last_used", "row"), [(1, 2), (2, 1)])
+def test_overlapping_branches_resolve_to_the_one_last_used(last_used, row):
+    w = _overlapping(last_used)
     w._check_labels_click(3.5, "bird1")
     assert w.current_labels_pos == row
 
 
-@pytest.mark.parametrize(("position", "active_branch", "row"), [("top1", 0, 1), ("main", 1, 2)])
-def test_the_band_under_the_cursor_beats_the_active_branch(position, active_branch, row):
-    w = _overlapping(active_branch, position)
+@pytest.mark.parametrize(("position", "last_used", "row"), [("top1", 1, 1), ("main", 2, 2)])
+def test_the_band_under_the_cursor_beats_the_branch_last_used(position, last_used, row):
+    w = _overlapping(last_used, position)
     w._check_labels_click(3.5, "bird1", panel=object(), y=0.0)
     assert w.current_labels_pos == row
 
 
 def test_an_empty_band_falls_back_to_what_is_at_that_time():
-    w = _overlapping(active_branch=0, position="top1")
+    w = _overlapping(last_used=1, position="top1")
     w._check_labels_click(1.5, "bird1", panel=object(), y=0.0)
     assert w.current_labels_pos == 0, "a click above a lone label no longer selects it"

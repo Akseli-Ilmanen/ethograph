@@ -705,23 +705,19 @@ class CurationPanel(QGroupBox):
         if activates:
             self.activate("label classes dropped into the curation scope")
         if dropped:
-            self._follow_branch(dropped)
+            self._show_branches(dropped)
         self._refresh_status()
 
-    def _follow_branch(self, label_ids) -> None:
-        """Make the branch the dropped classes belong to the editable one.
+    def _show_branches(self, label_ids) -> None:
+        """Show the branches the dropped classes belong to.
 
-        Reviewing a class means editing its labels, and only the active
-        branch is editable. Classes from several branches name no single
-        branch, so nothing changes then.
+        Reviewing a class means editing its labels, and a hidden branch is
+        locked.
         """
-        mappings = getattr(self.labels_widget, "_mappings", {}) or {}
-        branches = {int(mappings[i].get("branch", 0)) for i in label_ids if i in mappings}
-        if len(branches) != 1:
-            return
-        set_active = getattr(self.labels_widget, "set_active_branch", None)
-        if callable(set_active):
-            set_active(branches.pop())
+        mappings = self.labels_widget._mappings
+        for branch in sorted({int(mappings[i].get("branch", 0)) for i in label_ids if i in mappings}):
+            if not self.labels_widget.show_branch(branch):
+                notify(f"Branch {branch} is hidden — untick another branch to edit its labels.", severity="warning")
 
     def set_scope(self, label_ids, *, reason: str) -> None:
         """Replace the curation scope with *label_ids*, as if dragged in, and activate.
@@ -1991,7 +1987,7 @@ class CurationPanel(QGroupBox):
         What ``Ctrl+E`` does after a click on the label, minus the click: the
         next two plot clicks re-place it (start, then end). Edits go by click
         even when the labelling mode is keys, so one gesture serves the whole
-        review; a label outside the active branch is refused by
+        review; a label of a hidden branch is refused by
         ``_edit_label`` itself, and stays only playable.
         """
         found = self._current_row()

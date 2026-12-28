@@ -10,7 +10,7 @@ without the chunking, class-name and split bookkeeping being done by hand.
 1. **{ref}`FERAL's labels <target-feral-labels>`** — the simple one. Label
    in ethograph → export → train and predict in FERAL → import its
    predicted segments → curate them in the GUI. No segmentation model, no
-   features; the released FERAL is enough.
+   features.
 2. **{ref}`FERAL as a video feature <target-feral-feature>`** — label in
    ethograph → export → train FERAL and save its per-frame **embeddings** →
    they attach to every trial as a variable `feral`, optionally next to
@@ -154,11 +154,9 @@ its per-frame embedding becomes the variable `feral` on every trial, and a
 segmentation model reads it.
 
 ```{note}
-Exporting embeddings needs FERAL's `--save_embeddings` option, which is a
-[pull request](https://github.com/Akseli-Ilmanen/feral/pull/1) against
-FERAL at the time of writing. Until it is merged, install FERAL from that
-branch instead of the release:
-`pip install git+https://github.com/Akseli-Ilmanen/feral@export-embeddings`.
+Exporting embeddings needs FERAL's `--save_embeddings` option, which is in
+the release from version 1.0.2 on: `pip install feral`, or
+`pip install --upgrade feral` in an older environment.
 ```
 
 **1. The config** is the same one, with the columns the segmentation model
@@ -207,15 +205,18 @@ feral infer D:\project\feral\checkpoints\feral_c2f_best_checkpoint.pt D:\data\se
 feral infer D:\project\feral\checkpoints\feral_c2f_best_checkpoint.pt D:\data\ses-03\videos --output D:\project\feral\predictions\ses-03__videos.json --save_embeddings D:\project\feral\embeddings
 ```
 
-Every call adds `{video stem}.npy` files to the same `feral/embeddings/`.
+Every call adds one `{video name}.npz` per video (`clip.mp4` →
+`clip.mp4.npz`) to the same `feral/embeddings/`.
 The `--output` JSONs still import as in workflow 1: FERAL alone, the
 video-only baseline to compare the segmentation model against.
 
 **4. Back in ethograph**, nothing to import: a session opened under this
 config finds its videos' files in `feral/embeddings/` and carries the
 variable `feral` (a `(time, feral_dims)` array, memory-mapped and sampled
-onto the trial clock the way every video feature is). Then the pipeline is
-the usual one:
+onto the trial clock the way every video feature is). The first time, each
+`.npz` is unpacked to a `{video stem}.npy` beside it, and again whenever
+FERAL has written a newer one; a folder of `.npy` files alone works too.
+Then the pipeline is the usual one:
 
 ```python
 project.materialise()  # feral + changepoint columns → the materialised dataset
@@ -224,7 +225,11 @@ project.compare()
 project.inference()  # a prediction set beside every session
 ```
 
-**5. Curate in the GUI**, as in workflow 1. Drop `feral/embeddings/` onto
+After rerunning FERAL, call `materialise()` again: `train()` reuses a
+materialised dataset that already exists.
+
+**5. Curate in the GUI**, as in workflow 1. Once step 4 has unpacked the
+`.npy` files, drop `feral/embeddings/` onto
 the GUI window to see the embedding as a heatmap under the video, exactly
 as {doc}`video_features` describes for any folder of `.npy` files.
 

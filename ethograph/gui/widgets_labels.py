@@ -1,6 +1,7 @@
 """Widget for labeling segments in movement data."""
 
 import logging
+from itertools import count
 from pathlib import Path
 from typing import Any
 
@@ -64,12 +65,7 @@ _EVENT_TYPE_GLYPH = {
     EVENT_TYPE_POINT: "●",
 }
 
-# Fixed branch -> draw-position mapping. There are never more than 3 branches;
-# branch 0 always renders "full" (main), branch 1 always "top1", branch 2
-# always "top2". This is a hard rule — not user-configurable.
-_BRANCH_POSITION = {0: "main", 1: "top1", 2: "top2"}
-_POSITION_BRANCH = {position: branch for branch, position in _BRANCH_POSITION.items()}
-_BRANCH_POSITION_LABEL = {0: "Full", 1: "Top1", 2: "Top2"}
+_POSITION_NAMES = {"main": "Full", "top1": "Top1", "top2": "Top2"}
 
 from ethograph.gui.project import project_dir_of  # noqa: E402
 from ethograph.utils.paths import find_mapping_file  # noqa: E402
@@ -89,7 +85,7 @@ from .app_constants import (  # noqa: E402
     LABELS_TABLE_ID_COLUMN_WIDTH,
     LABELS_TABLE_ROW_HEIGHT,
     LABELS_WIDGET_SIZE_HINT_HEIGHT,
-    MAX_LABEL_BRANCHES,
+    MAX_SHOWN_BRANCHES,
 )
 from .file_dialogs import browse_open_dir, browse_open_dirs, browse_open_file  # noqa: E402
 from .widgets_curation import CurationPanel, drag_label_ids  # noqa: E402
@@ -237,12 +233,11 @@ class LabelsWidget(QWidget):
         self.previous_frame: int | None = None
 
         # UI components — branch tables
-        self.labels_table = None  # kept for backward compat; points to active branch table
+        self.labels_table = None  # kept for backward compat; points to the first branch table
         self._branch_sections: dict[int, dict] = {}  # branch_idx → {"label", "table", "widget", "checkbox"}
         self._branches_layout = None
         self._body: QWidget | None = None
         self._mapping_file_path: str | None = None
-        self._previous_active_branch: int | None = None
         self._label_table_dialog = None
 
         self._setup_ui()
@@ -251,9 +246,8 @@ class LabelsWidget(QWidget):
         self._mapping_file_path = str(mapping_path) if mapping_path else None
         self._mappings = load_label_mapping(mapping_path) if mapping_path else {}
         self.app_state._label_mappings = self._mappings
-        self.app_state._branch_shown = {0: True}
+        self.app_state._branch_shown = {}
         self._populate_labels_table()
-        self.restore_active_branch()
         # Whose labels these are is answered outside this widget (the data, the
         # project, the sidebar), so the gate follows that answer rather than
         # being decided once at build time.
@@ -418,27 +412,20 @@ class LabelsWidget(QWidget):
         self.plot_container.draw_all_labels(slots)
 
     def _compute_label_slots(self, intervals_df, prediction_dfs):
-        """Build draw-ready slot dicts from shown branches (fixed positions) + prediction panels.
+        """Build draw-ready slot dicts from shown branches + prediction panels.
 
-        Branch 0 always draws "main" (full), branch 1 "top1", branch 2 "top2" —
-        each only if that branch exists and its visibility checkbox is on.
+        Shown branches take their place from ``app_state.branch_positions``.
         Each prediction panel gets one full-height slot drawn on it alone.
         """
         state = self.app_state
         slots: list[dict] = []
         if intervals_df is not None and not intervals_df.empty:
-            for branch_idx, position in _BRANCH_POSITION.items():
-                if branch_idx not in self._branch_sections:
-                    continue
-                if not state._branch_shown.get(branch_idx, True):
-                    continue
+            for branch_idx, position in state.branch_positions.items():
                 branch_ids = {
                     lid
                     for lid, data in self._mappings.items()
                     if isinstance(lid, int) and lid != 0 and data.get("branch", 0) == branch_idx
                 }
-                if not branch_ids:
-                    continue
                 slots.append({"df": intervals_df, "label_ids": branch_ids, "position": position})
 
         sets = {s.path: s for s in state.prediction_sets}
@@ -682,7 +669,8 @@ class LabelsWidget(QWidget):
 
         add_branch_btn = QPushButton("+ Add branch")
         add_branch_btn.setToolTip(
-            f"A second set of labels drawn above the first (at most {MAX_LABEL_BRANCHES}: Full / Top1 / Top2)"
+            "Another set of labels, free to overlap the others in time.\n"
+            f"Up to {MAX_SHOWN_BRANCHES} branches are shown at once — tick the ones you want to see."
         )
         add_branch_btn.clicked.connect(self._add_new_branch)
         button_row.addWidget(add_branch_btn)
@@ -738,12 +726,10 @@ class LabelsWidget(QWidget):
     def _add_branch_section(self, branch_idx: int):
         """Add a UI section (checkbox + header label + table) for a branch.
 
-        Branch <-> draw-position is fixed (0=Full, 1=Top1, 2=Top2; see
-        ``_BRANCH_POSITION``) — at most :data:`MAX_LABEL_BRANCHES` branches
-        ever exist. The checkbox controls whether the branch is shown as an
-        overlay; clicking the branch name makes it the active (editable) one.
+        The checkbox shows the branch on the plots (at most
+        :data:`MAX_SHOWN_BRANCHES` are) and with that makes it editable.
         """
-        if branch_idx in self._branch_sections or branch_idx not in _BRANCH_POSITION:
+        if branch_idx in self._branch_sections:
             return
 
         section_widget = QWidget()
@@ -755,19 +741,13 @@ class LabelsWidget(QWidget):
         header_row.setContentsMargins(0, 0, 0, 0)
 
         show_checkbox = QCheckBox()
-        show_checkbox.setChecked(self.app_state._branch_shown.setdefault(branch_idx, True))
-        show_checkbox.setToolTip(
-            "Show this branch's labels on the plots.\n"
-            "This does NOT choose which branch you edit — click the branch name for that."
-        )
+        has_room = len(self.app_state._shown_branches) < MAX_SHOWN_BRANCHES
+        show_checkbox.setChecked(self.app_state._branch_shown.setdefault(branch_idx, has_room))
         show_checkbox.stateChanged.connect(lambda qt_state, b=branch_idx: self._on_branch_shown_changed(b, qt_state))
         header_row.addWidget(show_checkbox)
 
         header_label = QLabel()
         header_label.setSizePolicy(QSizePolicy.Maximum, QSizePolicy.Fixed)
-        header_label.setCursor(Qt.PointingHandCursor)
-        header_label.setToolTip("Click to make this the branch you edit (the checkbox only shows/hides it)")
-        header_label.mousePressEvent = lambda _event, b=branch_idx: self.set_active_branch(b)
         header_row.addWidget(header_label)
 
         if branch_idx > 0:
@@ -802,59 +782,61 @@ class LabelsWidget(QWidget):
 
         self._update_branch_header_styles()
 
-    def _update_branch_header_styles(self):
-        """Mark which branch is the editable one.
-
-        The checkbox (display) and the header (editable) were easy to confuse
-        when the only difference between an active and an inactive branch was
-        the shade of its name, so the active one says so in words.
-        """
-        active = self.app_state._active_branch
+    def _update_show_checkboxes(self):
+        """Lock the unticked checkboxes while every draw position is taken."""
+        shown = self.app_state._shown_branches
+        full = len(shown) >= MAX_SHOWN_BRANCHES
         for branch_idx, section in self._branch_sections.items():
-            name = f"Branch {branch_idx} ({_BRANCH_POSITION_LABEL[branch_idx]})"
-            if branch_idx == active:
-                section["label"].setText(f"✎ {name} — editing")
-                section["label"].setStyleSheet("QLabel { color: #ffe066; font-weight: bold; }")
+            locked = full and branch_idx not in shown
+            section["checkbox"].setEnabled(not locked)
+            section["checkbox"].setToolTip(
+                f"{MAX_SHOWN_BRANCHES} branches are already shown — untick one to show this one."
+                if locked
+                else "Show this branch's labels on the plots.\n"
+                "Every shown branch can be edited; a hidden one is locked."
+            )
+
+    def _update_branch_header_styles(self):
+        """Say where each branch is drawn, and dim the hidden (locked) ones."""
+        self._update_show_checkboxes()
+        shown = self.app_state._shown_branches
+        positions = self.app_state.branch_positions
+        for branch_idx, section in self._branch_sections.items():
+            if branch_idx in positions:
+                place = _POSITION_NAMES[positions[branch_idx]]
             else:
-                section["label"].setText(name)
-                section["label"].setStyleSheet("QLabel { color: #999; font-weight: normal; }")
+                place = "empty" if branch_idx in shown else "hidden"
+            section["label"].setText(f"Branch {branch_idx} ({place})")
+            colour = "#ffe066" if branch_idx in shown else "#999"
+            section["label"].setStyleSheet(f"QLabel {{ color: {colour}; }}")
 
-    def set_active_branch(self, branch_idx: int):
-        """Make *branch_idx* the active (editable) branch."""
-        if branch_idx not in self._branch_sections:
-            return
-        current = self.app_state._active_branch
-        if branch_idx == current:
-            return
-        self._previous_active_branch = current
-        self.app_state._active_branch = branch_idx
-        self.app_state.active_branch = branch_idx
-        self._update_branch_header_styles()
-
-    def restore_active_branch(self):
-        """Activate the branch remembered in the global settings, else the first one present."""
-        remembered = self.app_state.active_branch
-        if remembered not in self._branch_sections:
-            remembered = min(self._branch_sections, default=0)
-        self.app_state._active_branch = remembered
-        self._previous_active_branch = None
-        self._update_branch_header_styles()
+    def show_branch(self, branch_idx: int) -> bool:
+        """Show *branch_idx*, making it editable; False when no draw position is free."""
+        if branch_idx in self.app_state._shown_branches:
+            return True
+        if len(self.app_state._shown_branches) >= MAX_SHOWN_BRANCHES:
+            return False
+        self._branch_sections[branch_idx]["checkbox"].setChecked(True)
+        return True
 
     def _on_branch_shown_changed(self, branch_idx: int, qt_state):
         """Handle a branch's visibility checkbox being toggled."""
         self.app_state._branch_shown[branch_idx] = Qt.CheckState(qt_state) == Qt.Checked
+        if not self._is_editable_label(self.selected_labels):
+            # The class being placed was just hidden, and a hidden branch is locked.
+            self._reset_label_clicks()
+            self.ready_for_label_click = False
+            self.old_labels_pos = None
+            self.old_labels = None
+        self._update_branch_header_styles()
         self._sync_active_label_ids()
         if self.data_widget:
             self.data_widget.update_main_plot(preserve_x_range=True)
         self.refresh_labels_shapes_layer()
 
     def _add_new_branch(self):
-        """Add a new empty branch (triggered by '+' button), up to MAX_LABEL_BRANCHES."""
-        existing = set(self._branch_sections.keys())
-        if len(existing) >= MAX_LABEL_BRANCHES:
-            notify(f"Maximum of {MAX_LABEL_BRANCHES} label branches (Full / Top1 / Top2)", severity="warning")
-            return
-        new_idx = next(b for b in sorted(_BRANCH_POSITION) if b not in existing)
+        """Add a new empty branch (triggered by '+' button), at the lowest free number."""
+        new_idx = next(b for b in count() if b not in self._branch_sections)
         self._add_branch_section(new_idx)
         if self.data_widget:
             self.data_widget.update_main_plot(preserve_x_range=True)
@@ -874,23 +856,11 @@ class LabelsWidget(QWidget):
         section["widget"].setParent(None)
         section["widget"].deleteLater()
         self.app_state._branch_shown.pop(branch_idx, None)
-        if self.app_state._active_branch == branch_idx:
-            self.app_state._active_branch = min(self._branch_sections, default=0)
-            self.app_state.active_branch = self.app_state._active_branch
-        if self._previous_active_branch == branch_idx:
-            self._previous_active_branch = None
         if self.labels_table is section["table"]:
             self.labels_table = next((s["table"] for s in self._branch_sections.values()), None)
         self._update_branch_header_styles()
         if self.data_widget:
             self.data_widget.update_main_plot(preserve_x_range=True)
-
-    def toggle_branch(self):
-        """Swap the active branch with the previously-active one (Shift+B)."""
-        target = self._previous_active_branch
-        if target is None or target not in self._branch_sections:
-            return
-        self.set_active_branch(target)
 
     def _on_label_dropped(self, label_id: int, target_branch: int):
         """Handle a label being dragged from one branch table to another."""
@@ -979,8 +949,8 @@ class LabelsWidget(QWidget):
                 n_point,
             )
             self.app_state._label_mappings = self._mappings
-            new_branches = {data.get("branch", 0) for data in self._mappings.values() if isinstance(data, dict)}
-            self.app_state._branch_shown = dict.fromkeys(new_branches, True) if new_branches else {0: True}
+            # Refilled as the sections are rebuilt: the first branches get the places.
+            self.app_state._branch_shown = {}
             # Remove stale branch UI sections
             for b in list(self._branch_sections):
                 section = self._branch_sections.pop(b)
@@ -995,7 +965,6 @@ class LabelsWidget(QWidget):
             if self._label_table_dialog is not None and self._label_table_dialog.isVisible():
                 self._label_table_dialog.set_mappings(self._mappings)
             self._populate_labels_table()
-            self.restore_active_branch()
             self._sync_active_label_ids()
             self.refresh_gate()
             self.refresh_labels_shapes_layer()
@@ -1243,19 +1212,11 @@ class LabelsWidget(QWidget):
         """Populate per-branch tables with loaded mappings."""
         # Collect branches present in the mappings
         branches: set[int] = set()
-        clamped = False
         for lid, data in self._mappings.items():
             if isinstance(lid, int):
-                b = data.get("branch", 0)
-                if b not in _BRANCH_POSITION:
-                    data["branch"] = MAX_LABEL_BRANCHES - 1
-                    clamped = True
-                    b = MAX_LABEL_BRANCHES - 1
-                branches.add(b)
+                branches.add(data.get("branch", 0))
         if not branches:
             branches = {0}
-        if clamped:
-            notify(f"Some labels used a branch beyond the max of {MAX_LABEL_BRANCHES} — clamped", severity="warning")
 
         # Ensure branch sections exist for all branches in the mapping
         for b in sorted(branches):
@@ -1313,6 +1274,7 @@ class LabelsWidget(QWidget):
             first_branch = min(self._branch_sections)
             self.labels_table = self._branch_sections[first_branch]["table"]
 
+        self._update_branch_header_styles()
         self._sync_active_label_ids()
 
     def _on_table_selection_changed(self):
@@ -1362,9 +1324,7 @@ class LabelsWidget(QWidget):
         if _id not in self._mappings:
             return
 
-        # Only labels in the active branch can be edited.
-        label_branch = self._mappings[_id].get("branch", 0)
-        if label_branch != self.app_state._active_branch:
+        if self._refuse_hidden_branch(_id):
             return
 
         if self.frame_labelling:
@@ -1587,14 +1547,8 @@ class LabelsWidget(QWidget):
     def _check_labels_click(self, t_clicked: float, individual: str, panel=None, y: float | None = None) -> bool:
         """Check if the click is on an existing interval or point, and select it.
 
-        **Any label the user can see is selectable** — the gate is the shown
-        branches (``active_label_ids``), not the active one.  Selection is a
-        read affordance: it drives playback (V), the space-plot highlight and
-        the heatmap sort, and gating it on the active branch made all three
-        silently do nothing on a label that was plainly visible.  Mutation
-        stays branch-scoped instead: :meth:`_delete_label` and
-        :meth:`_edit_label` refuse a selection outside the active branch, and
-        the clicked class is only adopted for drawing when it is editable.
+        **Any label the user can see is selectable and editable** — the gate
+        is the shown branches (``active_label_ids``).
 
         Labels of different branches overlap in time, each in its own band, so
         the click's height picks the branch (:meth:`_click_branch_order`).
@@ -1675,8 +1629,8 @@ class LabelsWidget(QWidget):
 
         A branch is drawn in its own band, so the band under the cursor names
         the branch that was clicked. Where that band holds nothing at the
-        clicked time — or the click carries no height — the active branch is
-        the one being worked on, and any other shown branch comes last.
+        clicked time — or the click carries no height — the branch of the class
+        last used is the one being worked on, and any other shown branch comes last.
         """
         shown = self.app_state.active_label_ids
         if shown is None:
@@ -1684,10 +1638,10 @@ class LabelsWidget(QWidget):
         order: list[set[int] | None] = []
         if self.plot_container is not None and panel is not None and y is not None:
             position = self.plot_container.label_position_at(panel, y)
-            if position is not None:
-                branch = _POSITION_BRANCH[position]
+            branch = next((b for b, p in self.app_state.branch_positions.items() if p == position), None)
+            if branch is not None:
                 order.append({lid for lid in shown if self._mappings.get(lid, {}).get("branch", 0) == branch})
-        order.append(shown & self.app_state.editable_label_ids)
+        order.append(shown - self.app_state.other_branch_label_ids(self.selected_labels))
         order.append(shown)
         return order
 
@@ -1747,28 +1701,28 @@ class LabelsWidget(QWidget):
         return False
 
     def _is_editable_label(self, label_id: int | None) -> bool:
-        """True iff *label_id*'s class belongs to the currently active branch."""
+        """True iff *label_id*'s class belongs to a shown branch; a hidden one is locked."""
         if label_id is None:
             return False
-        editable = self.app_state.editable_label_ids
-        return editable is None or int(label_id) in editable
+        shown = self.app_state.active_label_ids
+        return shown is None or int(label_id) in shown
 
     def _adopt_clicked_class(self, label_id: int) -> None:
         """Make the clicked label's class the one new labels are drawn with.
 
-        Only for the active branch: clicking a label of another branch selects
-        it (for playback) but must not change what the next drawn label is.
+        Not while a state label is half placed: its class is already decided.
         """
-        if self._is_editable_label(label_id):
+        if self.first_click is None:
             self.selected_labels = label_id
 
-    def _refuse_foreign_branch(self, label_id: int | None) -> bool:
-        """Warn and return True when *label_id* is outside the active branch."""
+    def _refuse_hidden_branch(self, label_id: int | None) -> bool:
+        """Warn and return True when *label_id*'s branch is hidden."""
         if self._is_editable_label(label_id):
             return False
-        name = self._mappings.get(label_id, {}).get("name", label_id)
+        mapping = self._mappings.get(label_id, {})
         notify(
-            f"'{name}' belongs to another branch — activate that branch to edit it.",
+            f"'{mapping.get('name', label_id)}' is on hidden branch {mapping.get('branch', 0)} — "
+            "tick that branch's checkbox to edit it.",
             severity="warning",
         )
         return True
@@ -1902,22 +1856,13 @@ class LabelsWidget(QWidget):
             self.old_labels_pos = None
             self.old_labels = None
 
-        # Only the active branch's labels are editable — every other branch's
-        # labels must be protected from trimming/overwriting, whether or not
-        # that branch is currently shown as an overlay.
-        editable_ids = self.app_state.editable_label_ids
-        if editable_ids is not None:
-            all_ids = {lid for lid, d in self._mappings.items() if isinstance(lid, int) and lid != 0}
-            protected = all_ids - editable_ids
-        else:
-            protected = None
         df = add_interval(
             df,
             onset_s,
             offset_s,
             self.selected_labels,
             individual,
-            protected_label_ids=protected,
+            protected_label_ids=self.app_state.other_branch_label_ids(self.selected_labels),
             individual_rec=receiver,
         )
         self.app_state.label_intervals = df
@@ -2073,7 +2018,7 @@ class LabelsWidget(QWidget):
             return
 
         _, _, labels = get_interval_bounds(df, self.current_labels_pos)
-        if self._refuse_foreign_branch(int(labels)):
+        if self._refuse_hidden_branch(int(labels)):
             return
 
         self.app_state.record_label_edit("delete label")
@@ -2138,7 +2083,7 @@ class LabelsWidget(QWidget):
             notify("Predictions are read-only — cannot edit.", severity="warning")
             return
 
-        if self._refuse_foreign_branch(self.current_labels):
+        if self._refuse_hidden_branch(self.current_labels):
             return
 
         self.old_labels_pos = self.current_labels_pos

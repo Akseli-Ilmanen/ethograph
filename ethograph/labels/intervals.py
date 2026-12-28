@@ -628,7 +628,7 @@ def add_interval(
         Individual performing the behaviour (actor).
     protected_label_ids : set[int] | None
         Label IDs that must not be trimmed or split (e.g. labels belonging
-        to inactive branches).  ``None`` means no protection.
+        to other branches).  ``None`` means no protection.
     individual_rec : str
         Recipient of the behaviour; :data:`NO_RECIPIENT` for a solo one.
     confidence : float
@@ -668,7 +668,7 @@ def add_interval(
         ro, rf = row["onset_s"], row["offset_s"]
         rid = row["labels"]
 
-        # Never trim/split intervals from protected (inactive) branches
+        # Never trim/split intervals from protected (other) branches
         if protected_label_ids is not None and int(rid) in protected_label_ids:
             kept.append(row.to_dict())
             continue
@@ -748,7 +748,7 @@ def find_interval_at(
         the current individual name doesn't match what a loaded file stores.
     label_ids : set[int] | None
         When given, only match intervals whose ``labels`` value is in this set.
-        Useful for restricting to the active branch.
+        Useful for restricting to one branch.
     individual_rec : str | None
         Recipient to match; ``None`` matches any (same fallback role).
 

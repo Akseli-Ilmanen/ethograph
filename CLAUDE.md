@@ -201,7 +201,7 @@ The one singleton panel. **The console binds what a panel renders**, not what ba
 **Storage:** TSV (`labels.tsv`, one per session folder; `io/session_layout.py` names every session file), columns `onset_s, offset_s, labels (int), individual, individual_rec, event_type, confidence, labeling_method, trial, changepoint_corrected, prediction_source, n_samples`; `onset_s`/`offset_s` are trial-relative. Names in `mapping.txt`. In memory: `app_state._all_labels_df` (all trials), `app_state.label_intervals` (current trial).
 
 - **A label's subject is a pair: `individual` + `individual_rec`** (`NO_RECIPIENT` = solo). The receiver is an attribute, never a second track; exclusivity is per actor.
-- **A visible label is a selectable label**; mutation refuses a selection outside the active branch.
+- **Every shown branch is editable, a hidden one is locked**; placing a label trims only its own branch.
 - **Every label carries a `labeling_method`** ∈ {`manual`, `automated`, `curated`} and a `confidence`. The GUI's only transition is automated → curated; an edit → manual, a new prediction → automated. A trial is curated iff none of its labels is automated; the verdict goes to the metadata table's `curated` column, only while `app_state.curation_active`. Automated labels draw dotted, manual/curated solid.
 - **Curation has one home: the Curation section of the Labels tab** (`widgets_curation.py`). **The grids are review surfaces over the scope, never separate curation systems**: what is on screen is what every operation runs over.
 - **A curation workflow is a recording of the GUI, never a second way of doing anything** (`labels/workflow.py`); `STEP_KINDS` is the one contract and every handler drives the widget a user would.

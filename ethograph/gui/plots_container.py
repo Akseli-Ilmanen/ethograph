@@ -1240,6 +1240,7 @@ class UnifiedPanelContainer(LabelDrawingMixin, QWidget):
         naturals = []
         for plot in panels:
             axis = plot.plotItem.getAxis("left")
+            self._watch_tick_text_width(axis)
             if not axis.isVisible():
                 # e.g. the raster hides its left axis; show a valueless gutter
                 # so its plot area still lines up with the others.
@@ -1255,6 +1256,27 @@ class UnifiedPanelContainer(LabelDrawingMixin, QWidget):
 
         # Right-inset measurement needs the new left widths laid out first.
         QTimer.singleShot(0, self._align_axes_right)
+
+    def _watch_tick_text_width(self, axis: pg.AxisItem) -> None:
+        """Re-align whenever an axis's tick text changes width.
+
+        pyqtgraph measures tick text only while painting, after a pan/zoom has
+        already scheduled (and run) the alignment pass, so a range signal alone
+        aligns against stale widths. The axis reports the new width through
+        ``_updateMaxTextSize``; wrap it per instance to hear about it.
+        """
+        if getattr(axis, "_align_text_watch", False):
+            return
+        axis._align_text_watch = True
+        original = axis._updateMaxTextSize
+
+        def update_max_text_size(x: int) -> None:
+            before = axis.textWidth
+            original(x)
+            if axis.textWidth != before:
+                self.schedule_axis_align()
+
+        axis._updateMaxTextSize = update_max_text_size
 
     def _align_axes_right(self) -> None:
         """Pass 2: every panel ends its plotting rectangle one common gutter
@@ -1289,18 +1311,35 @@ class UnifiedPanelContainer(LabelDrawingMixin, QWidget):
             return
         self._xsync_guard = True
         try:
-            t0, t1 = xrange
-            for widget in self._visible_panel_widgets():
-                other = widget.plotItem.vb
-                if other is vb:
-                    continue
-                other.setXRange(t0, t1, padding=0)
+            if not self._copy_xrange(vb):
+                # A panel clamped the range it was handed: its x-limits are
+                # not the source's (each panel refreshes its own limits when
+                # it redraws, and not every panel redraws on a trial change).
+                # Give every panel the current limits, then copy again.
+                self._apply_all_zoom_constraints()
+                self._copy_xrange(vb)
+                if self.app_state.lock_axes:
+                    self.toggle_axes_lock()
         finally:
             self._xsync_guard = False
         # Session basis: the drawn label set depends on the viewport, so a
         # zoom/pan must refresh it (debounced).
         if getattr(self.app_state, "display_basis", "trial") == "session":
             self._labels_zoom_timer.start()
+
+    def _copy_xrange(self, source: pg.ViewBox) -> bool:
+        """Give every other open panel *source*'s x-range; whether all of them took it as given."""
+        t0, t1 = source.viewRange()[0]
+        tolerance = abs(t1 - t0) * 1e-9
+        agreed = True
+        for widget in self._visible_panel_widgets():
+            other = widget.plotItem.vb
+            if other is source:
+                continue
+            other.setXRange(t0, t1, padding=0)
+            o0, o1 = other.viewRange()[0]
+            agreed = agreed and abs(o0 - t0) <= tolerance and abs(o1 - t1) <= tolerance
+        return agreed
 
     def _apply_panel_sizes(self):
         """Default vertical sizing from `_PANEL_RATIOS` via resizeDocks.
