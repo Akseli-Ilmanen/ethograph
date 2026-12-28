@@ -84,8 +84,8 @@ other panel.
 
 Under the branch tables: **Label table…** (every trial's labels as a
 spreadsheet), **+ Add label** (the `mapping.txt` editor — the one place a class
-is created) and **+ Add branch** (a second set of labels drawn above the first,
-at most three: Full / Top1 / Top2).
+is created) and **+ Add branch** (another set of labels, free to overlap the
+others; up to three are shown at once, see {doc}`branches`).
 
 ![keyboard](../../_static/media/keyboard.png)
 

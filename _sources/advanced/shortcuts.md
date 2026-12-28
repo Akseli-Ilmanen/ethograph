@@ -54,7 +54,6 @@ useful guide when guessing a binding.
 | `Ctrl+D` | Delete selected label (after selecting label) |
 | `Ctrl+Z` | Undo the last label placed, moved or deleted (cancels a half-placed label first) |
 | `Ctrl+S` | Save `labels.tsv` file |
-| `Shift+B` | Swap the active branch with the previously-active one |
 
 ## Curation
 
