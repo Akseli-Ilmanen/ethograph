@@ -1,6 +1,7 @@
 """Widget for labeling segments in movement data."""
 
 import logging
+from html import escape
 from itertools import count
 from pathlib import Path
 from typing import Any
@@ -2165,8 +2166,8 @@ class LabelsWidget(QWidget):
         overlay = QLabel(canvas_widget)
         overlay.setAttribute(Qt.WA_TransparentForMouseEvents)
         overlay.setAlignment(Qt.AlignCenter)
-        overlay.setStyleSheet(self._overlay_stylesheet("white"))
-        overlay.setFixedHeight(36)
+        overlay.setTextFormat(Qt.RichText)
+        overlay.setStyleSheet(self._OVERLAY_STYLESHEET)
         overlay.hide()
         self._label_overlay = overlay
         self._label_overlay_last_text = ""
@@ -2216,24 +2217,7 @@ class LabelsWidget(QWidget):
                     time_s = video_frame / self.app_state.video_fps
                 else:
                     return
-            df = self.app_state.label_intervals
-            ind = self._current_individual()
-            mappings = self._mappings
-
-            text = ""
-            css_color = "white"
-            active_ids = self.app_state.active_label_ids
-            if df is not None and not df.empty:
-                idx = find_interval_at(df, time_s, ind, label_ids=active_ids)
-                if idx is not None:
-                    _, _, labels = get_interval_bounds(df, idx)
-                    if labels in mappings and labels != 0:
-                        text = mappings[labels]["name"]
-                        color = mappings[labels]["color"]
-                        if hasattr(color, "tolist"):
-                            color = color.tolist()
-                        r, g, b = (int(c * 255) for c in color[:3])
-                        css_color = f"rgb({r},{g},{b})"
+            text = self._overlay_html(self._labels_at(time_s))
 
             if text == self._label_overlay_last_text:
                 return
@@ -2242,10 +2226,8 @@ class LabelsWidget(QWidget):
             if not text:
                 overlay.hide()
                 return
-            overlay.setStyleSheet(self._overlay_stylesheet(css_color))
             overlay.setText(text)
             overlay.adjustSize()
-            overlay.setFixedHeight(36)
             _reposition_overlay()
             overlay.show()
             overlay.raise_()
@@ -2267,18 +2249,39 @@ class LabelsWidget(QWidget):
             if hasattr(self, "_update_labels_text"):
                 self._update_labels_text()
 
-    @staticmethod
-    def _overlay_stylesheet(color: str) -> str:
-        return (
-            "QLabel {"
-            "  background: rgba(0, 0, 0, 160);"
-            f"  color: {color};"
-            "  font-size: 22px;"
-            "  font-weight: bold;"
-            "  padding: 4px 16px;"
-            "  border-radius: 6px;"
-            "}"
-        )
+    _OVERLAY_STYLESHEET = (
+        "QLabel {"
+        "  background: rgba(0, 0, 0, 160);"
+        "  color: white;"
+        "  font-size: 22px;"
+        "  font-weight: bold;"
+        "  padding: 4px 16px;"
+        "  border-radius: 6px;"
+        "}"
+    )
+
+    def _labels_at(self, time_s: float) -> list[int]:
+        """The label under trial-relative *time_s* in each shown branch, lowest branch first."""
+        df = self.app_state.label_intervals
+        if df is None or df.empty:
+            return []
+        active = self.app_state.active_label_ids
+        ids_by_branch: dict[int, set[int]] = {}
+        for label_id, data in self._mappings.items():
+            if label_id != 0 and (active is None or label_id in active):
+                ids_by_branch.setdefault(data.get("branch", 0), set()).add(label_id)
+        individual = self._current_individual()
+        hits = (find_interval_at(df, time_s, individual, label_ids=ids_by_branch[b]) for b in sorted(ids_by_branch))
+        return [get_interval_bounds(df, idx)[2] for idx in hits if idx is not None]
+
+    def _overlay_html(self, label_ids: list[int]) -> str:
+        """One line per label, each in its own class colour."""
+        lines = []
+        for label_id in label_ids:
+            data = self._mappings[label_id]
+            r, g, b = (int(c * 255) for c in data["color"][:3])
+            lines.append(f'<span style="color: rgb({r},{g},{b})">{escape(data["name"])}</span>')
+        return "<br>".join(lines)
 
     def refresh_labels_shapes_layer(self):
         """Refresh: ensure overlay exists, then force an update."""

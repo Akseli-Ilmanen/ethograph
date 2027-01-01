@@ -16,6 +16,7 @@ Panels (every one optional):
 """
 
 import base64
+import logging
 from pathlib import Path
 from typing import Any, Dict
 
@@ -60,6 +61,8 @@ from .plots_raster import RasterPlot
 from .plots_spectrogram import SharedAudioCache, SpectrogramPlot
 from .trial_bars import draw_trial_bars, trial_bars
 from .widgets_transform import compute_energy_envelope
+
+logger = logging.getLogger(__name__)
 
 #: Overlay-name prefix of the per-class onset-model probability curves.
 ONSET_CURVE_PREFIX = "onset_curve:"
@@ -457,6 +460,17 @@ class UnifiedPanelContainer(LabelDrawingMixin, QWidget):
         dock.setTitleBarWidget(_PanelDockTitleBar(dock, title, on_close, on_move=lambda: self._show_move_menu(dock)))
         return dock
 
+    def _discard_dock(self, dock: QDockWidget) -> None:
+        """Take a closed panel's dock out of the host for good.
+
+        Qt keeps a placeholder under the closed dock's name and saves it with
+        the layout. Names are reused (:meth:`_canonicalize_dock_names`), so the
+        placeholder must not keep one that the next panel gets.
+        """
+        dock.setObjectName("")
+        self._dock_host.removeDockWidget(dock)
+        dock.deleteLater()
+
     # ------------------------------------------------------------------
     # Dynamic-panel registry (generic; every type is an instance list)
     # ------------------------------------------------------------------
@@ -824,8 +838,7 @@ class UnifiedPanelContainer(LabelDrawingMixin, QWidget):
             feature_panels = self._panels_of_group("feature")
             self.active_feature_plot = feature_panels[0] if feature_panels else None
         if dock is not None:
-            self._dock_host.removeDockWidget(dock)
-            dock.deleteLater()
+            self._discard_dock(dock)
         else:
             plot.setParent(None)
             plot.deleteLater()
@@ -874,8 +887,7 @@ class UnifiedPanelContainer(LabelDrawingMixin, QWidget):
         if self.active_panels is not None:
             self.active_panels.unregister(panel)
         if dock is not None:
-            self._dock_host.removeDockWidget(dock)
-            dock.deleteLater()
+            self._discard_dock(dock)
 
     def _anchor_dock_for_group(self, group: str) -> QDockWidget | None:
         """Audio panels stay grouped at the top of the default vertical stack
@@ -981,6 +993,16 @@ class UnifiedPanelContainer(LabelDrawingMixin, QWidget):
             counters[plot.panel_type] = i + 1
             self._dyn_docks[plot].setObjectName(f"panel_{plot.panel_type}_{i}")
 
+    def _names_a_dock_twice(self, blob: bytes) -> bool:
+        """Whether a saved dock arrangement holds one open panel's name more than once.
+
+        Qt then matches panels to the wrong slots and can leave all of them
+        outside the window. Names are stored as length-prefixed UTF-16.
+        """
+        docks = [*self._dyn_docks.values(), *self._panel_docks.values()]
+        names = [dock.objectName().encode("utf-16-be") for dock in docks]
+        return any(blob.count(len(name).to_bytes(4, "big") + name) > 1 for name in names)
+
     def layout_state(self) -> dict:
         """Serializable panel layout: the open panels (type + full per-panel
         settings: feature, dim selections — a dim absent means "All" — and
@@ -1060,7 +1082,11 @@ class UnifiedPanelContainer(LabelDrawingMixin, QWidget):
         if blob:
             # Deferred so it runs after the _apply_panel_sizes singleShot that
             # update_audio_panels / visibility changes schedule.
-            data = QByteArray(base64.b64decode(blob))
+            raw = base64.b64decode(blob)
+            if self._names_a_dock_twice(raw):
+                logger.warning("Saved panel arrangement names a panel twice; stacking the panels instead.")
+                return
+            data = QByteArray(raw)
             QTimer.singleShot(0, lambda: self._dock_host.restoreState(data))
 
     def update_feature_plots(self, **kwargs) -> None:

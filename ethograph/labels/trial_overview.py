@@ -11,8 +11,10 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 
+import matplotlib
 import pandas as pd
 
+from ethograph.io.metadata_table import MISSING_GROUP, trial_groups
 from ethograph.labels.intervals import EVENT_TYPE_POINT, LABELING_AUTOMATED
 
 Rgb = tuple[int, int, int]
@@ -143,6 +145,58 @@ def sort_rows(rows: list[OverviewRow], order: str, durations: dict | None = None
         known = durations or {}
         return sorted(rows, key=lambda row: (row.trial not in known, known.get(row.trial, 0.0)))
     return sorted(rows, key=lambda row: (row.is_empty, row.span_s))
+
+
+@dataclass(frozen=True)
+class Condition:
+    """A trial's value in the chosen metadata column, and the colour that stands for it."""
+
+    label: str
+    color: Rgb
+
+
+#: The colour of a trial without a value: never one a real value can get.
+MISSING_COLOR: Rgb = (205, 205, 205)
+#: Up to this many values get distinct hues; more numbers than this are shaded low to high.
+_MAX_DISTINCT = 9
+
+
+def _condition_colors(labels: list[str]) -> list[Rgb]:
+    """One colour per value of *labels*, in order."""
+    if len(labels) <= _MAX_DISTINCT:
+        # tab10 without its grey, which would read as a missing value.
+        tab10 = matplotlib.colormaps["tab10"]
+        picked = [tab10(i) for i in (0, 1, 2, 3, 4, 5, 6, 8, 9)[: len(labels)]]
+    else:
+        numbers = pd.to_numeric(pd.Series(labels), errors="coerce")
+        if numbers.notna().all() and numbers.abs().max() < math.inf:
+            low, high = numbers.min(), numbers.max()
+            positions = [(n - low) / ((high - low) or 1.0) for n in numbers]
+            picked = [matplotlib.colormaps["viridis"](float(x)) for x in positions]
+        else:
+            picked = [matplotlib.colormaps["turbo"](i / (len(labels) - 1)) for i in range(len(labels))]
+    return [(round(r * 255), round(g * 255), round(b * 255)) for r, g, b, _a in picked]
+
+
+def _numeric_first(label: str) -> tuple[bool, float, str]:
+    number = pd.to_numeric(label, errors="coerce")
+    return (True, 0.0, label) if pd.isna(number) else (False, float(number), label)
+
+
+def trial_conditions(df: pd.DataFrame, column: str, trials: list) -> tuple[list[Condition], list[Condition]]:
+    """The condition of each of *trials*, and the legend: every value among them, in order.
+
+    Colours come from the values of the whole table, so filtering the trials
+    never recolours the ones that stay.
+    """
+    every_trial = [*df["trial"], *trials]
+    _, labels = trial_groups(df, column, every_trial)
+    values = sorted((label for label in labels if label != MISSING_GROUP), key=_numeric_first)
+    by_label = {label: Condition(label, color) for label, color in zip(values, _condition_colors(values), strict=True)}
+    by_label[MISSING_GROUP] = Condition(MISSING_GROUP, MISSING_COLOR)
+    groups, shown = trial_groups(df, column, trials)
+    present = set(shown)
+    return [by_label[shown[g]] for g in groups], [c for label, c in by_label.items() if label in present]
 
 
 #: What stretch of a trial a row shows, key -> the text shown for it.

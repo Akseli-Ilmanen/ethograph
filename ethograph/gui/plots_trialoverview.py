@@ -2,8 +2,8 @@
 
 A window of its own (**Tools → Labels: Trial overview**) that stays open
 while labelling. The rows are the trials the trials table shows — filter the
-table and the overview shows that subset — in the table's order, or sorted by
-trial duration or by the time from the first label to the last. About fifty
+table and the overview shows that subset — sorted by the time
+from the first label to the last, by trial duration, or in the table's order. About fifty
 rows are on screen at a time; the wheel and the scroll bar move through the
 rest. A row shows the labelled part of its trial — first label to last, with
 a padding the user picks, lined up on the first label — or the whole trial
@@ -22,6 +22,7 @@ edit redraws only the rows that changed.
 from __future__ import annotations
 
 import math
+from html import escape
 
 import numpy as np
 import pyqtgraph as pg
@@ -40,10 +41,12 @@ from qtpy.QtWidgets import (
     QWidget,
 )
 
+from ethograph.io.metadata_table import condition_columns
 from ethograph.labels.trial_overview import (
     DEFAULT_PAD_S,
     EXTENTS,
     SORT_ORDERS,
+    Condition,
     OverviewRow,
     RowExtent,
     branch_mappings,
@@ -56,6 +59,7 @@ from ethograph.labels.trial_overview import (
     row_index_at,
     sort_rows,
     spike_unit,
+    trial_conditions,
 )
 
 from .label_drawing_mixin import _method_style, _point_pen
@@ -75,6 +79,12 @@ _RECT_ALPHA = 180
 _MIN_TICK_PX = 14.0
 #: How close (pixels) the cursor has to be to a dash for the hover to name it.
 _DASH_HOVER_PX = 4.0
+#: Width (pixels) of the strip beside the trial ids that shows each trial's condition.
+_STRIP_PX = 14
+#: Pixels between the trial ids and what is right of them.
+_ID_GAP_PX = 5
+#: The most values the legend names; hovering the strip names any of them.
+_LEGEND_MAX = 12
 _BACKGROUND = "white"
 _AXIS_COLOR = (40, 40, 40)
 _CURRENT_ROW_COLOR = (0, 0, 0, 28)
@@ -137,12 +147,37 @@ class _RowItem(pg.GraphicsObject):
             painter.drawLines(self._spikes)  # type: ignore[call-overload]
 
 
+#: ``app_state.trial_overview_branch`` when every branch is shown at once.
+ALL_BRANCHES = "all"
+
+
 class _TrialAxis(pg.AxisItem):
-    """The left axis: a trial id at the middle of its row, thinned so ids never overlap."""
+    """The left axis: a trial id at the middle of its row, thinned so ids never overlap.
+
+    With conditions set, a strip between the ids and the rows shows each trial's colour.
+    """
 
     def __init__(self):
         super().__init__(orientation="left")
         self.trials: list = []
+        self.conditions: list[Condition] = []
+
+    def set_conditions(self, conditions: list[Condition]) -> None:
+        """One condition per row, or none at all to hide the strip."""
+        self.conditions = conditions
+        self.setStyle(tickTextOffset=_ID_GAP_PX + (_STRIP_PX if conditions else 0))
+
+    def drawPicture(self, p, axisSpec, tickSpecs, textSpecs):
+        if self.conditions:
+            # The rows run downwards, so the axis' range is upside down.
+            bottom, top = self.range
+            size = self.size()
+            row_px = size.height() / (bottom - top)
+            strip = QRectF(size.width() - _STRIP_PX, 0.0, _STRIP_PX, size.height())
+            for i in range(max(0, math.floor(top)), min(len(self.conditions), math.ceil(bottom))):
+                band = QRectF(strip.left(), (i - top) * row_px, _STRIP_PX, row_px)
+                p.fillRect(band.intersected(strip), QColor(*self.conditions[i].color))
+        super().drawPicture(p, axisSpec, tickSpecs, textSpecs)
 
     def tickValues(self, minVal, maxVal, size):
         # The rows run downwards, so the axis hands its range over upside down.
@@ -162,6 +197,8 @@ class _TrialAxis(pg.AxisItem):
 class TrialOverviewPlot(pg.PlotWidget):
     #: Which unit's spikes are drawn, in words; empty while spikes are off.
     spike_note_changed = Signal(str)
+    #: The conditions the rows on screen have; empty while no column is chosen.
+    legend_changed = Signal(list)
 
     """The overview itself; ``open_trial_overview`` puts it in its window."""
 
@@ -172,9 +209,9 @@ class TrialOverviewPlot(pg.PlotWidget):
         self.app_state = meta.app_state
         self.rows: list[OverviewRow] = []
         #: A ``SORT_ORDERS`` key.
-        self.sort_order = "table"
+        self.sort_order = "label_span"
         #: The label branch whose labels the rows hold; ``None`` is every branch at once.
-        self.branch: int | None = min(self.app_state.branch_positions, default=None)
+        self.branch: int | None = self._remembered_branch()
         #: An ``EXTENTS`` key: the labelled part of each trial, or the whole of it.
         self.extent_mode = "labels"
         #: Seconds shown either side of the labelled part.
@@ -191,6 +228,8 @@ class TrialOverviewPlot(pg.PlotWidget):
         #: What the spike ticks on screen were drawn from.
         self._spikes_from: tuple | None = None
         self.spike_note = ""
+        #: The values of the chosen metadata column among the rows, in order.
+        self.legend: list[Condition] = []
 
         self.setBackground(_BACKGROUND)
         for name in ("left", "bottom"):
@@ -223,6 +262,7 @@ class TrialOverviewPlot(pg.PlotWidget):
         # table, and several signals of one edit become one refresh.
         state = self.app_state
         state.trials_changed.connect(self.schedule_refresh)
+        state.metadata_df_changed.connect(self.schedule_refresh)
         state.label_intervals_changed.connect(self.schedule_refresh)
         state.trial_changed.connect(self.schedule_refresh)
         meta.plot_container.labels_redraw_needed.connect(self.schedule_refresh)
@@ -252,6 +292,16 @@ class TrialOverviewPlot(pg.PlotWidget):
         self.extent_mode = mode
         self.pad_s = float(pad_s)
         self.refresh()
+
+    def _remembered_branch(self) -> int | None:
+        """The branch the user last picked, else (never picked, or not in this mapping) the lowest one shown."""
+        saved = self.app_state.get_with_default("trial_overview_branch")
+        if saved == ALL_BRANCHES:
+            return None
+        for branch in branches_of(self.app_state._label_mappings or {}):
+            if saved == str(branch):
+                return branch
+        return min(self.app_state.branch_positions, default=None)
 
     def set_branch(self, branch: int | None) -> None:
         self.branch = branch
@@ -315,8 +365,37 @@ class TrialOverviewPlot(pg.PlotWidget):
                 self.rows, self.extents = rows, extents
                 self.last_redrawn = changed
             self._fit_x()
+        self._sync_conditions()
         self._sync_spikes()
         self._sync_current_row()
+
+    def condition_choices(self) -> list[str]:
+        """The metadata columns the trials can be coloured by."""
+        df = self.app_state.metadata_df
+        return [] if df is None else condition_columns(df)
+
+    def condition_column(self) -> str | None:
+        """The chosen metadata column; ``None`` when none is chosen or this table lacks it."""
+        saved = self.app_state.get_with_default("trial_overview_condition")
+        return saved if saved in self.condition_choices() else None
+
+    def set_condition_column(self, column: str | None) -> None:
+        self.app_state.trial_overview_condition = column or ""
+        self._sync_conditions()
+
+    def _sync_conditions(self) -> None:
+        """Bring the strip in line with the rows, the metadata table and the chosen column."""
+        column = self.condition_column()
+        conditions: list[Condition] = []
+        legend: list[Condition] = []
+        if column is not None:
+            trials = [row.trial for row in self.rows]
+            conditions, legend = trial_conditions(self.app_state.metadata_df, column, trials)
+        if conditions != self._axis.conditions:
+            self._axis.set_conditions(conditions)
+        if legend != self.legend:
+            self.legend = legend
+            self.legend_changed.emit(legend)
 
     def _sync_spikes(self) -> None:
         """Draw the selected units' spikes on every row; nothing selected draws none."""
@@ -411,7 +490,21 @@ class TrialOverviewPlot(pg.PlotWidget):
         """Make *trial* current in the main GUI with the time cursor at *t_rel* (trial-relative)."""
         self.meta.navigation_widget.navigate_to_trial_time(trial, t_rel)
 
+    def _condition_at(self, scene_pos) -> str | None:
+        """What the condition strip says at *scene_pos*, in words; ``None`` off the strip."""
+        area = self._axis.sceneBoundingRect()
+        if not self._axis.conditions or not area.contains(scene_pos) or scene_pos.x() < area.right() - _STRIP_PX:
+            return None
+        index = row_index_at(self.vb.mapSceneToView(scene_pos).y(), len(self.rows))
+        if index is None:
+            return None
+        return f"trial {self.rows[index].trial}  ·  {self.condition_column()}: {self._axis.conditions[index].label}"
+
     def _on_hover(self, scene_pos) -> None:
+        condition = self._condition_at(scene_pos)
+        if condition is not None:
+            QToolTip.showText(self.mapToGlobal(self.mapFromScene(scene_pos)), condition, self)
+            return
         hit = self._row_and_time(scene_pos)
         if hit is None:
             QToolTip.hideText()
@@ -437,13 +530,28 @@ class TrialOverviewWindow(QWidget):
         self.sort_combo = QComboBox()
         for key, text in SORT_ORDERS.items():
             self.sort_combo.addItem(text, key)
+        self.sort_combo.setCurrentIndex(self.sort_combo.findData(self.plot.sort_order))
         self.sort_combo.setToolTip("Shortest first. The trials themselves are the ones the trials table shows.")
         self.sort_combo.currentIndexChanged.connect(lambda _i: self.plot.set_sort_order(self.sort_combo.currentData()))
         self.branch_combo = QComboBox()
         self.branch_combo.setToolTip("Which label branch the rows show.")
         self._sync_branches()
-        self.branch_combo.currentIndexChanged.connect(lambda _i: self.plot.set_branch(self.branch_combo.currentData()))
+        self.branch_combo.currentIndexChanged.connect(self._on_branch_picked)
         self.plot.app_state.label_intervals_changed.connect(self._sync_branches)
+        self.condition_combo = QComboBox()
+        self.condition_combo.setToolTip(
+            "A column of the trials' metadata. Its value is shown as a colour left of every row."
+        )
+        self._sync_condition_choices()
+        self.condition_combo.currentIndexChanged.connect(
+            lambda _i: self.plot.set_condition_column(self.condition_combo.currentData())
+        )
+        self.plot.app_state.metadata_df_changed.connect(self._sync_condition_choices)
+        self.legend_label = QLabel()
+        self.legend_label.setTextFormat(Qt.TextFormat.RichText)
+        self.legend_label.setWordWrap(True)
+        self._show_legend(self.plot.legend)
+        self.plot.legend_changed.connect(self._show_legend)
         self.extent_combo = QComboBox()
         for key, text in EXTENTS.items():
             self.extent_combo.addItem(text, key)
@@ -481,6 +589,9 @@ class TrialOverviewWindow(QWidget):
         bar.addWidget(QLabel("Branch:"))
         bar.addWidget(self.branch_combo)
         bar.addSpacing(12)
+        bar.addWidget(QLabel("Condition:"))
+        bar.addWidget(self.condition_combo)
+        bar.addSpacing(12)
         bar.addWidget(QLabel("Show:"))
         bar.addWidget(self.extent_combo)
         self.pad_label = QLabel("Padding:")
@@ -497,6 +608,7 @@ class TrialOverviewWindow(QWidget):
         body.addWidget(self.scroll_bar)
         layout = QVBoxLayout(self)
         layout.addLayout(bar)
+        layout.addWidget(self.legend_label)
         layout.addLayout(body, 1)
         self._sync_scroll()
 
@@ -516,6 +628,30 @@ class TrialOverviewWindow(QWidget):
         self.branch_combo.blockSignals(blocked)
         if wanted != self.plot.branch:
             self.plot.set_branch(wanted)
+
+    def _sync_condition_choices(self, *_args) -> None:
+        """Offer the metadata table's columns, with the chosen one selected if the table has it."""
+        blocked = self.condition_combo.blockSignals(True)
+        self.condition_combo.clear()
+        self.condition_combo.addItem("None", None)
+        for column in self.plot.condition_choices():
+            self.condition_combo.addItem(column, column)
+        chosen = self.plot.condition_column()
+        self.condition_combo.setCurrentIndex(0 if chosen is None else self.condition_combo.findData(chosen))
+        self.condition_combo.blockSignals(blocked)
+
+    def _show_legend(self, legend: list[Condition]) -> None:
+        entries = [f'<span style="color: rgb{c.color}">■</span>&nbsp;{escape(c.label)}' for c in legend[:_LEGEND_MAX]]
+        if len(legend) > _LEGEND_MAX:
+            entries.append(f"+{len(legend) - _LEGEND_MAX} more (hover the strip)")
+        self.legend_label.setText(" &nbsp; ".join(entries))
+        self.legend_label.setVisible(bool(legend))
+
+    def _on_branch_picked(self, _index: int) -> None:
+        """Show the picked branch and remember it; a fallback in ``_sync_branches`` is not a pick."""
+        branch = self.branch_combo.currentData()
+        self.plot.app_state.trial_overview_branch = ALL_BRANCHES if branch is None else str(branch)
+        self.plot.set_branch(branch)
 
     def _on_extent_changed(self, *_args) -> None:
         mode = self.extent_combo.currentData()

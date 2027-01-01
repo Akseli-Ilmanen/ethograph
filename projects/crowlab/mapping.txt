@@ -25,18 +25,20 @@
 24 swoopOutLeft 0
 25 lookgToFallingPellet 0
 26 postNod 0
-27 reachRightCornerInTwo 0
+27 stickAvailable 1 point
 28 stickPulledOut 1 point
-29 stickBeakAligned 1 point
+29 stickGripped 1 point
 30 boxEntered 1 point
 31 pelletStickFirstContact 1 point
 32 pelletStickLastContact 1 point
-33 boxLeft 1 point
+33 boxExit 1 point
 34 stickInserted 1 point
+35 pelletBeakFirstContact 1 point
 37 pelletReach 1
 38 pelletBring 1
-39 pelletMovement 3
-40 pelletLost 2
+39 pelletMovement 2
+40 pelletLost 1
+41 pelletNearlyOffTable 2
 50 stimulation 0
 101 Pellet_Feeder_Motor
 102 Pellet_Rutsche

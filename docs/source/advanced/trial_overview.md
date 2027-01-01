@@ -17,10 +17,15 @@ it open beside the main window while labelling.
   scale, so lengths can be compared across trials.
 - The rows are the trials the trials table shows: filter the table and the
   overview shows that subset.
-- **Branch** picks which label branch the rows show (the one being edited
-  when the window opens), or *All* to overlay every branch.
-- **Sort** orders the rows: as in the trials table, by trial duration, or by
-  the time from a trial's first label to its last (shortest first).
+- **Branch** picks which label branch the rows show, or *All* to overlay every
+  branch. Your choice is remembered the next time you open Ethograph.
+- **Condition** picks a column of the trials' metadata, and a strip of colour
+  left of each row shows that trial's value in it. The colours are named above
+  the rows; hover the strip to read a trial's value. Trials without a value are
+  grey. A column with many different numbers is shaded from low to high.
+- **Sort** orders the rows: by the time from a trial's first label to its last
+  (the default) or by trial duration, both shortest first, or as in the trials
+  table.
 - About fifty trials are on screen at a time. The mouse wheel and the scroll
   bar move through the rest; Ctrl + wheel zooms.
 - The current trial's row has a light band behind it.

@@ -271,6 +271,12 @@ class AppStateSpec:
         "label_grid_sort": (str, "trial", True),
         "video_grid_sort": (str, "duration", True),
         "label_grid_window_s": (float, 1.0, True),
+        # The label branch the trial overview shows: a branch number, "all",
+        # or "" until the user picks one.
+        "trial_overview_branch": (str, "", True),
+        # The metadata column the overview colours its trials by, "" for none.
+        # SCOPE_LOCAL: a column name belongs to one dataset.
+        "trial_overview_condition": (str, "", True, SCOPE_LOCAL),
         # The video grid's own playback speed — deliberately decoupled from
         # playback_speed_pct (tweaking it for a slow-motion review must not
         # disturb the main GUI's speed) but, like the rest of the grid

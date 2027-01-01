@@ -7,6 +7,7 @@ import pytest
 
 from ethograph.labels.intervals import EVENT_TYPE_POINT, EVENT_TYPE_STATE, LABELING_AUTOMATED, LABELING_MANUAL
 from ethograph.labels.trial_overview import (
+    MISSING_COLOR,
     OverviewDash,
     OverviewRect,
     RowExtent,
@@ -19,6 +20,7 @@ from ethograph.labels.trial_overview import (
     row_index_at,
     sort_rows,
     spike_unit,
+    trial_conditions,
 )
 
 MAPPINGS = {
@@ -151,7 +153,7 @@ def test_click_on_a_row_navigates_to_that_trial_and_time(moll2025_gui, qtbot):
     plot = open_trial_overview(meta, shell)
     shell.show()
     qtbot.waitExposed(plot)
-    assert [row.trial for row in plot.rows] == list(state.trials)
+    assert {row.trial for row in plot.rows} == set(state.trials)
 
     index = next(i for i, row in enumerate(plot.rows) if str(row.trial) != str(state.trials_sel))
     target = plot.rows[index].trial
@@ -197,6 +199,10 @@ def test_the_overview_shows_the_trials_the_table_shows_and_sorts_them(moll2025_g
     plot = open_trial_overview(meta, shell)
     window = plot.window()
 
+    # The combo must name the order the rows are actually in when the window opens.
+    assert window.sort_combo.currentData() == plot.sort_order == "label_span"
+    assert plot.rows == sort_rows(plot.rows, "label_span")
+
     window.sort_combo.setCurrentIndex(window.sort_combo.findData("duration"))
     durations = plot._trial_durations(list(state.trials))
     assert [durations[row.trial] for row in plot.rows] == sorted(durations.values())
@@ -204,3 +210,86 @@ def test_the_overview_shows_the_trials_the_table_shows_and_sorts_them(moll2025_g
     state.trials = list(state.trials)[:2]
     plot.refresh()
     assert sorted(str(row.trial) for row in plot.rows) == sorted(str(t) for t in state.trials)
+
+
+def test_the_picked_branch_is_remembered_but_a_fallback_is_not(moll2025_gui):
+    from ethograph.gui.plots_trialoverview import TrialOverviewWindow
+
+    _shell, meta = moll2025_gui
+    state = meta.app_state
+    original = state._label_mappings
+    spare = max(original) + 1
+    state._label_mappings = {**original, spare: {**original[max(original)], "branch": 7}}
+    window = TrialOverviewWindow(meta)
+    for picked in (None, 7):
+        window.branch_combo.setCurrentIndex(window.branch_combo.findText("All" if picked is None else "Branch 7"))
+        reopened = TrialOverviewWindow(meta)
+        assert reopened.plot.branch == reopened.branch_combo.currentData() == picked
+
+    # A mapping without the branch shows another one, and keeps the choice for the next that has it.
+    state._label_mappings = original
+    window._sync_branches()
+    assert TrialOverviewWindow(meta).plot.branch != 7
+    assert state.trial_overview_branch == "7"
+
+
+def test_condition_colours_survive_filtering_and_missing_values_stay_grey():
+    df = pd.DataFrame({"trial": [1, 2, 3, 4], "context": ["a", "b", "c", None]})
+
+    every, legend = trial_conditions(df, "context", [1, 2, 3, 4])
+    filtered, _ = trial_conditions(df, "context", [4, 3])
+
+    assert [c.label for c in legend] == ["a", "b", "c", "n/a"]
+    assert len({c.color for c in legend}) == 4
+    assert filtered == [every[3], every[2]]
+    assert every[3].color == MISSING_COLOR
+
+
+def test_many_numbers_are_ordered_as_numbers():
+    df = pd.DataFrame({"trial": range(12), "weight": range(12)})
+
+    _, legend = trial_conditions(df, "weight", list(range(12)))
+
+    assert [c.label for c in legend] == [str(i) for i in range(12)]
+    greens = [c.color[1] for c in legend]  # viridis' green only rises
+    assert greens == sorted(greens)
+
+
+def test_the_condition_strip_paints_each_trials_colour_beside_its_row(moll2025_gui, qtbot):
+    from ethograph.gui.plots_trialoverview import _STRIP_PX, open_trial_overview
+
+    shell, meta = moll2025_gui
+    state = meta.app_state
+    trials = list(state.trials)
+    plot = open_trial_overview(meta, shell)
+    window = plot.window()
+    state.metadata_df = pd.DataFrame({"trial": trials, "context": [f"c{i % 2}" for i in range(len(trials))]})
+    shell.show()
+    qtbot.waitExposed(plot)
+
+    window.condition_combo.setCurrentIndex(window.condition_combo.findData("context"))
+    qtbot.wait(50)
+
+    value = dict(zip(state.metadata_df["trial"], state.metadata_df["context"], strict=True))
+    image = plot.grab().toImage()
+    ratio = image.devicePixelRatio()
+    area = plot._axis.sceneBoundingRect()
+    for i, row in enumerate(plot.rows[:10]):
+        condition = plot._axis.conditions[i]
+        assert condition.label == value[row.trial]
+        y = plot.vb.mapViewToScene(_point(0.0, i + 0.5)).y()
+        at = plot.mapFromScene(_point(area.right() - _STRIP_PX / 2, y))
+        assert image.pixelColor(int(at.x() * ratio), int(at.y() * ratio)).getRgb()[:3] == condition.color
+    assert "c0" in window.legend_label.text()
+
+    # A table without the column shows no strip, and does not forget the choice.
+    state.metadata_df = pd.DataFrame({"trial": trials})
+    plot.refresh()
+    assert plot._axis.conditions == [] and window.condition_combo.currentData() is None
+    assert state.trial_overview_condition == "context"
+
+
+def _point(x: float, y: float):
+    from qtpy.QtCore import QPointF
+
+    return QPointF(x, y)

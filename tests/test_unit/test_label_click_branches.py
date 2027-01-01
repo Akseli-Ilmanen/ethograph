@@ -67,6 +67,7 @@ class _Labels:
     _apply_label = LabelsWidget._apply_label
     _delete_label = LabelsWidget._delete_label
     _edit_label = LabelsWidget._edit_label
+    _labels_at = LabelsWidget._labels_at
 
     def __init__(self, state: _State):
         self.app_state = state
@@ -275,3 +276,17 @@ def test_an_empty_band_falls_back_to_what_is_at_that_time():
     w = _overlapping(last_used=1, position="top1")
     w._check_labels_click(1.5, "bird1", panel=object(), y=0.0)
     assert w.current_labels_pos == 0, "a click above a lone label no longer selects it"
+
+
+@pytest.mark.parametrize(
+    ("shown", "expected"),
+    [({0: True, 1: True}, [1, 2]), ({0: True, 1: False}, [1])],
+)
+def test_the_video_text_names_the_label_of_every_shown_branch(shown, expected):
+    w = _Labels(_State(shown=shown))
+    df = w.app_state.label_intervals
+    df["onset_s"], df["offset_s"] = 1.0, 2.0
+    # Stored order must not decide the order on screen.
+    w.app_state.label_intervals = df.iloc[::-1].reset_index(drop=True)
+    assert w._labels_at(1.5) == expected
+    assert w._labels_at(2.5) == []
